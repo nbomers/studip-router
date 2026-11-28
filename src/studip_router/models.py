@@ -86,6 +86,10 @@ class CourseDate:
 
         return folder_category(self.category) == "exams"
 
-    def when(self) -> str:
-        """Local time, e.g. "Wed 14.10. 10:00"."""
-        return self.start.astimezone().strftime("%a %d.%m. %H:%M")
+    def when(self, now: datetime | None = None) -> str:
+        """Local time, e.g. "Wed 14.10. 10:00"; with the year when it is more than
+        half a year away or in the past year ("Mon 10.02.2031 09:00")."""
+        start = self.start.astimezone()
+        moment = now or datetime.now().astimezone()
+        far = abs((start - moment).days) > 183
+        return start.strftime("%a %d.%m.%Y %H:%M" if far else "%a %d.%m. %H:%M")

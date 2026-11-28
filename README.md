@@ -84,14 +84,18 @@ uv tool install studip-router
 studip
 ```
 
-The first start opens a setup in three steps. Every field is prefilled with a
+The first start opens a setup in four steps. Every field is prefilled with a
 good guess, so usually you only press Enter:
 
 | Step | Asks for | Prefilled with |
 |---|---|---|
-| **1/3** | Stud.IP address, username, password | — (the password goes to the OS keychain) |
-| **2/3** | where your course folders live | the folder that **already contains most of your courses** — searched in iCloud Drive, Documents, Desktop, Dropbox, OneDrive, Google Drive, Nextcloud. Nothing found: a new `iCloud Drive/Uni/WiSe 2026-27` (without iCloud: `~/Documents/Uni/…`) |
-| **3/3** | which courses to sync, the subfolders of new course folders, the default folder | the courses that already have a folder (all of them when starting fresh); the subfolders your existing course folders share — otherwise `Folien, Übungen, Klausur, Sonstiges` |
+| **1/4** | your university (type its name) or any Stud.IP address, username, password | — a list of 37 Stud.IP installations to pick from; an address copied from the browser is cut to the right base (the password goes to the OS keychain) |
+| **2/4** | where your course folders live | the folder that **already contains most of your courses** — searched in iCloud Drive, Documents, Desktop, Dropbox, OneDrive, Google Drive, Nextcloud. Nothing found: a new `iCloud Drive/Uni/WiSe 2026-27` (without iCloud: `~/Documents/Uni/…`) |
+| **3/4** | which courses to sync, their folder names, the subfolders of new course folders, the default folder | the courses that already have a folder plus every course of the newest semester; short folder names (`Introduction to X` → `X`, `r` renames); the subfolders your existing course folders share — otherwise `Folien, Übungen, Klausur, Sonstiges` |
+| **4/4** | background sync, notifications, videos and large files | auto-sync **off** (offered every 2 h), notifications on, videos and files over 200 MB skipped |
+
+Set up shortly before a semester starts (within 60 days), the setup offers that
+semester's courses too and names the new folder after it.
 
 Missing folders are created after one confirmation, each course folder with the
 same subfolders. Because their names say what they hold, files land in the right

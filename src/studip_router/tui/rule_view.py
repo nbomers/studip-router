@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+import mimetypes
+from datetime import date, datetime
 from typing import ClassVar
 
 from textual import on, work
@@ -30,7 +31,7 @@ from ..suggest import (
     suggest_rules,
 )
 from ..tomlwrite import append_blocks, rule_block
-from .common import View, clip, plural
+from .common import View, clip, error_text, plural
 from .widgets import (
     ConfirmScreen,
     course_color,
@@ -64,11 +65,11 @@ class RulesView(View):
                 yield Input(id="test-folder", placeholder="e.g. Übungsblätter")
                 yield Static("Simulation: edit metadata below to match the real file.")
                 yield Label("Size in MB")
-                yield Input(value="0.095367431640625", id="test-size")
-                yield Label("MIME type")
-                yield Input(value="application/octet-stream", id="test-mime")
-                yield Label("Changed (ISO date/time; no offset means local time)")
-                yield Input(value=datetime.now().astimezone().isoformat(), id="test-date")
+                yield Input(value="1", id="test-size")
+                yield Label("MIME type  [dim](empty: from the file name)[/dim]")
+                yield Input(id="test-mime", placeholder="e.g. application/pdf")
+                yield Label("Changed  [dim](date, e.g. 2026-10-01; empty: today)[/dim]")
+                yield Input(id="test-date", placeholder=date.today().isoformat())
                 yield Label("Description")
                 yield Input(id="test-description")
                 yield Label("Stud.IP folder type (optional)")
@@ -110,6 +111,7 @@ class RulesView(View):
     def load(self) -> None:
         found: list[tuple[str, Suggestion]] = []
         self.skipped = []
+        self.defaulted: dict[tuple[str, str], int] = {}
         try:
             with self.client() as client:
                 active = [c for c in self.cfg.courses.values() if not c.exclude]
@@ -133,18 +135,30 @@ class RulesView(View):
                         {r.id for r in c.rules},
                         by_name=not self.cfg.auto_route,
                         own=self.cfg.keywords,
+                        auto=self.cfg.auto_route,
                     ):
                         if s.rule["match"].get("folder") not in known:
                             found.append((c.id, s))
+                    # where a rule would really help: folders whose files fall through
+                    route = build_router(self.cfg, c)
+                    for f in files:
+                        try:
+                            if route(f).by_default:
+                                top = f.folder_path.strip("/").split("/")[0] or "(top folder)"
+                                key = (c.name or c.target, top)
+                                self.defaulted[key] = self.defaulted.get(key, 0) + 1
+                        except RenameError:
+                            continue
         except ApiError as exc:
             self.idle()
             self.check_login(exc)
-            self.app.call_from_thread(self.status, f"[red]{esc(exc)}[/red]")
+            self.app.call_from_thread(self.status, error_text(exc))
             return
         self.app.call_from_thread(self.fill, found)
 
     def fill(self, found: list[tuple[str, Suggestion]]) -> None:
         self.suggestions = found
+        self.defaulted = getattr(self, "defaulted", {})
         names = {c.id: c.name or c.target for c in self.cfg.courses.values()}
         selection = self.query_one(SelectionList)
         selection.clear_options()
@@ -169,14 +183,30 @@ class RulesView(View):
             f"{plural(len(found), 'suggestion')} - [b]w[/b] adds the ticked ones "
             "[dim](Space ticks)[/dim]"
             if found
-            else "[green]✓ No new suggestions[/green] [dim]- your Stud.IP folders are covered[/dim]"
+            else "[green]✓ No new suggestions[/green] [dim]- automatic sorting and your rules "
+            "cover the folders it can recognise[/dim]"
         )
+        for (course, folder), count in sorted(self.defaulted.items(), key=lambda kv: -kv[1])[:5]:
+            text += (
+                f"\n[yellow]! {esc(clip(course, 28))}: {esc(count)} file(s) in "
+                f"“{esc(clip(folder, 30))}” go to the default folder[/yellow] "
+                "[dim]- Preview (p), then + on a file adds a rule for them[/dim]"
+            )
         if self.skipped:
             skipped = ", ".join(clip(name, 30) for name, _ in self.skipped)
             reasons = {why for _, why in self.skipped}
             reason = reasons.pop() if len(reasons) == 1 else "details in the log"
             text += f"\n[dim]◎ not looked at: {esc(skipped)} ({esc(reason)})[/dim]"
         self.status(text)
+        selection.display = bool(found)  # no empty box under "No new suggestions"
+        self.refresh_bindings()
+        if found:  # Space ticks right away, not the tab bar's first
+            selection.focus()
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "write":
+            return bool(self.suggestions)
+        return True
 
     def action_write(self) -> None:
         chosen = self.query_one(SelectionList).selected
@@ -229,10 +259,11 @@ class RulesView(View):
         try:
             import math
 
-            size_mb = float(self.query_one("#test-size", Input).value)
+            size_mb = float(self.query_one("#test-size", Input).value.replace(",", ".") or 0)
             if not math.isfinite(size_mb) or size_mb < 0:
                 raise ValueError("Size must be finite and non-negative")
-            changed = datetime.fromisoformat(self.query_one("#test-date", Input).value)
+            typed = self.query_one("#test-date", Input).value.strip()
+            changed = datetime.fromisoformat(typed) if typed else datetime.now()
             if changed.tzinfo is None:
                 changed = changed.astimezone()
         except ValueError as exc:
@@ -245,7 +276,9 @@ class RulesView(View):
             folder_path=folder,
             size=int(size_mb * 1024 * 1024),
             chdate=changed,
-            mime_type=self.query_one("#test-mime", Input).value,
+            mime_type=self.query_one("#test-mime", Input).value.strip()
+            or mimetypes.guess_type(name)[0]
+            or "application/octet-stream",
             description=self.query_one("#test-description", Input).value,
             folder_type=self.query_one("#test-folder-type", Input).value,
             downloadable=True,

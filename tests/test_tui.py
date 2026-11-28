@@ -182,6 +182,8 @@ async def test_courses_toggle_and_add(course_dir: Path, root: Path) -> None:
 @respx.mock
 async def test_rules_suggest_and_test(course_dir: Path) -> None:
     install(respx.mock)
+    cfg_file = Path(paths.config_file())  # with automatic sorting they change nothing
+    cfg_file.write_text(cfg_file.read_text().replace("[sync]\n", "[sync]\nauto_route = false\n"))
     app = StudipRouterApp()
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.press("r")
@@ -226,9 +228,14 @@ async def test_first_run_setup(root: Path, monkeypatch, password: str) -> None:
         await pilot.click("#next")
         selection = app.screen.query_one(SelectionList)
         await wait_for(pilot, lambda: selection.option_count == 2)
-        assert selection.selected == [0]  # only the course with a matching folder
+        # the course with a folder, and the other course of this semester: new
+        # courses have no folder yet, they must not drop out silently
+        assert selection.selected == [0, 1]
+        selection.deselect(1)
         assert app.screen.query_one("#default-target", Input).value == "Misc"
         assert app.screen.query_one("#course-folders", Input).value == "Misc, Slides"
+        await pilot.click("#next3")
+        await wait_for(pilot, lambda: app.screen.query_one("#step4").display)
         await pilot.click("#save")
         await wait_for(pilot, lambda: isinstance(app.screen, HomeScreen))
         cfg = config()
@@ -265,11 +272,13 @@ async def test_first_run_setup_from_scratch(tmp_path: Path, monkeypatch) -> None
         assert app.screen.query_one("#course-folders", Input).value == (
             "Folien, Übungen, Klausur, Sonstiges"
         )
+        await pilot.click("#next3")
+        await wait_for(pilot, lambda: app.screen.query_one("#step4").display)
         await pilot.click("#save")
         await wait_for(pilot, lambda: isinstance(app.screen, ConfirmScreen))
         await pilot.press("y")
         await wait_for(pilot, lambda: isinstance(app.screen, HomeScreen))
-        course = new / "Introduction to Quantum Cooking"
+        course = new / "Quantum Cooking"  # short name: "Introduction to" dropped
         assert sorted(p.name for p in course.iterdir()) == [
             "Folien",
             "Klausur",

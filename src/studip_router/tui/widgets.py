@@ -164,10 +164,11 @@ class ConfirmScreen(ModalScreen[bool]):
     ]
     ENTER_DELAY = 0.4  # seconds
 
-    def __init__(self, question: str, detail: str = "") -> None:
+    def __init__(self, question: str, detail: str = "", *, default: bool = True) -> None:
         super().__init__()
         self.question = question
         self.detail = detail
+        self.default = default  # what Enter answers; False for risky questions
         self._opened = time.monotonic()
 
     def _too_early(self) -> bool:
@@ -184,7 +185,7 @@ class ConfirmScreen(ModalScreen[bool]):
 
     def on_mount(self) -> None:
         self._opened = time.monotonic()
-        self.query_one("#yes", Button).focus()
+        self.query_one("#yes" if self.default else "#no", Button).focus()
 
     @on(Button.Pressed)
     def pressed(self, event: Button.Pressed) -> None:
@@ -194,7 +195,7 @@ class ConfirmScreen(ModalScreen[bool]):
 
     def action_enter(self) -> None:
         if not self._too_early():
-            self.dismiss(True)
+            self.dismiss(self.default)
 
     def action_answer(self, value: bool) -> None:
         self.dismiss(value)
@@ -398,11 +399,19 @@ HELP = """\
   b          preview: report a file sorted wrong (you send it)
   d          preview: full paths and metadata (Ctrl+Y copies)
   /          preview: filter by course or path
+  v          preview: show / hide files that are not downloaded
+  i          preview: never download this file (again: download it)
+  c          preview: set up new courses
   v          announcements: switch list / text on small screens
   u          settings: undo last change
   Enter      size limit: enter a custom MB value
   Ctrl+R     sync: list again
   ← →        change a setting (saved at once)
+
+[b]Setup[/b]
+  ↓          from the address field into the list of universities
+  r          course step: rename the new folder of a course
+  a          course step: tick all / none
 """
 
 

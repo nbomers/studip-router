@@ -82,8 +82,11 @@ async def shoot_setup() -> None:
     """The first-run setup, with a made-up home folder that already has course folders."""
     from textual.widgets import Input
 
+    from studip_router import auth
     from studip_router.tui import StudipRouterApp
 
+    # CI and containers have no keychain: show the setup as a laptop sees it
+    auth.keychain_problem = lambda: None  # type: ignore[assignment]
     home = Path(tempfile.mkdtemp()) / "home"
     semester = home / "Documents" / "Uni" / "Semester 5"
     for course in ("Quantum Cooking", "Rocket Gardening"):
@@ -101,6 +104,7 @@ async def shoot_setup() -> None:
         async with app.run_test(size=(110, 30)) as pilot:
             for field, value in (("url", BASE), ("username", "jdoe"), ("password", "pw")):
                 app.screen.query_one(f"#{field}", Input).value = value
+            await settle(pilot, 5)
             await pilot.click("#connect")
             await settle(pilot, 40)
             app.save_screenshot("setup-folders.svg", str(OUT))

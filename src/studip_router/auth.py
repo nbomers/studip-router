@@ -61,10 +61,21 @@ def _os_keyring() -> KeyringBackend:
     raise AuthError(f"no supported OS keychain: {NO_KEYCHAIN_HINT}")
 
 
+# Without a usable keychain the UI keeps the password in memory for this run only
+# (it asks again at the next start); never written anywhere.
+_session: dict[str, str] = {}
+
+
+def remember_for_session(base_url: str, username: str, password: str) -> None:
+    _session[_account(base_url, username)] = password
+
+
 def get_password(base_url: str, username: str) -> str:
     """Return the stored password, or STUDIP_ROUTER_PASSWORD if set (for CI/headless use)."""
     if env := os.environ.get("STUDIP_ROUTER_PASSWORD"):
         return env
+    if remembered := _session.get(_account(base_url, username)):
+        return remembered
     try:
         password = _os_keyring().get_password(SERVICE, _account(base_url, username))
     except keyring.errors.KeyringError as exc:
@@ -85,6 +96,7 @@ def set_password(base_url: str, username: str, password: str) -> None:
 
 
 def delete_password(base_url: str, username: str) -> bool:
+    _session.pop(_account(base_url, username), None)
     try:
         _os_keyring().delete_password(SERVICE, _account(base_url, username))
     except keyring.errors.PasswordDeleteError:
@@ -104,7 +116,7 @@ def keychain_problem() -> str | None:
 
 
 def has_password(base_url: str, username: str) -> bool:
-    if os.environ.get("STUDIP_ROUTER_PASSWORD"):
+    if os.environ.get("STUDIP_ROUTER_PASSWORD") or _account(base_url, username) in _session:
         return True
     try:
         return bool(_os_keyring().get_password(SERVICE, _account(base_url, username)))

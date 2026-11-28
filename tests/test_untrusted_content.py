@@ -125,6 +125,16 @@ async def test_tui_sync_preview_survives_markup_in_names(setup: Path, monkeypatc
             if isinstance(app.screen, SyncView) and app.screen.plan is not None:
                 break
         table = app.screen.query_one(DataTable)
-        cells = [str(table.get_cell_at((r, 2))) for r in range(table.row_count)]
+        source = 2 if app.screen._with_course else 1  # one course: no course column
+        cells = [str(table.get_cell_at((r, source))) for r in range(table.row_count)]
         # shown literally (long paths are cut with "…" for display)
-        assert any("[/b]" in c and "[link=x]" in c and c.endswith(".pdf") for c in cells), cells
+        # both ends survive the cut, literally: markup would have swallowed them
+        assert any(
+            (
+                "Blatt" not in c
+                and c.split("/", 1)[-1].startswith("[/")
+                and c.endswith("[/link].pdf")
+            )
+            or ("[/b]" in c and "[link=x]" in c and c.endswith(".pdf"))
+            for c in cells
+        ), cells

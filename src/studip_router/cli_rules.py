@@ -159,7 +159,12 @@ def rules_suggest(
             suggestions = [
                 s
                 for s in suggest_rules(
-                    files, cfg.course_dir(c), existing, by_name=not cfg.auto_route, own=cfg.keywords
+                    files,
+                    cfg.course_dir(c),
+                    existing,
+                    by_name=not cfg.auto_route,
+                    own=cfg.keywords,
+                    auto=cfg.auto_route,
                 )
                 if s.rule["match"].get("folder") not in known_folders
             ]
