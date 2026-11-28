@@ -166,7 +166,9 @@ def _keys(screen: type) -> dict[str, str]:
 
 
 def test_view_keys_do_not_reuse_home_letters_in_the_footer() -> None:
-    assert "r" not in _keys(SyncView) and _keys(SyncView)["ctrl+r"] == "refresh"
+    every = {b.key: b.action for b in SyncView.BINDINGS}  # ctrl+r is in ?, not the footer
+    assert "r" not in _keys(SyncView) and every["ctrl+r"] == "refresh"
+    assert "c" not in _keys(SyncView)
     history = _keys(HistoryView)
     assert "o" not in history and "r" not in history
     assert history["f"] == "reveal"

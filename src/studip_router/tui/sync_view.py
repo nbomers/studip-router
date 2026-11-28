@@ -22,7 +22,7 @@ from .. import paths
 from ..api import ApiError
 from ..dates import Change, check_dates
 from ..fsutil import Locked
-from ..planner import Action, Kind
+from ..planner import Action, Kind, SkipReason, exclusion_detail
 from ..reorganize import (
     pending_moves,
 )
@@ -46,7 +46,9 @@ from .common import (
     View,
     _names,
     clip,
+    error_text,
     is_default_routed,
+    is_program,
     plan_summary,
     plan_summary_short,
     rel,
@@ -62,23 +64,35 @@ from .widgets import (
     course_color,
 )
 
+EXCLUSIONS = {SkipReason.EXCLUDED.value, SkipReason.TOO_LARGE.value}
+
+
+def size_text(size: int) -> str:
+    if size < 1024:
+        return f"{size} bytes"
+    if size < 1024**2:
+        return f"{size / 1024:.0f} KB"
+    return f"{size / 1024**2:.1f} MB"
+
 
 class SyncView(View):
     """Preview table; with ``auto`` it asks to sync right away (home: "s")."""
 
     TITLE = "Sync"
     BINDINGS: ClassVar = [
+        # The footer shows what fits in 80 columns; the rest is in ? and the status lines.
         Binding("escape,q", "back", "Back"),
         Binding("s,enter", "start", "Sync now"),
-        Binding("v", "toggle_skipped", "Show skipped"),
-        Binding("i", "ignore", "Never download"),
-        Binding("plus", "add_rule", "Rule for this file"),
-        Binding("b", "report", "Sorted wrong?"),
         Binding("d", "details", "Details"),
         Binding("slash", "filter", "Filter"),
-        Binding("right_square_bracket", "page(1)", "Next page"),
-        Binding("left_square_bracket", "page(-1)", "Previous page"),
-        Binding("ctrl+r", "refresh", "Refresh"),
+        Binding("plus", "add_rule", "Rule"),
+        Binding("b", "report", "Sorted wrong?"),
+        Binding("v", "toggle_skipped", "Show skipped", show=False),
+        Binding("i", "ignore", "Never download", show=False),
+        Binding("c", "courses", "Courses", show=False),
+        Binding("right_square_bracket", "page(1)", "Next page", show=False),
+        Binding("left_square_bracket", "page(-1)", "Previous page", show=False),
+        Binding("ctrl+r", "refresh", "Refresh", show=False),
         Binding("r", "refresh", show=False),  # before 0.4.2; r is Rules on the home screen
         Binding("j", "cursor('down')", show=False),
         Binding("k", "cursor('up')", show=False),
@@ -108,8 +122,35 @@ class SyncView(View):
         yield RichLog(id="log", markup=True, wrap=True)
         yield Footer()
 
+    ROW_ACTIONS = frozenset({"details", "add_rule", "report", "ignore"})
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        """Row actions only where there is a row: never on an empty or running screen."""
+        if action in self.ROW_ACTIONS:
+            return not self.running and bool(getattr(self, "row_actions", []))
+        if action == "start":  # nothing to do: no "Sync now" (Enter still reloads)
+            return not self.running and (self.used or self.plan is None or bool(self._todo()))
+        if action == "filter":
+            return bool(getattr(self, "row_actions", [])) or bool(
+                self.query_one("#plan-filter", Input).value
+            )
+        return True
+
+    def action_courses(self) -> None:
+        self.app.open_action("c")  # type: ignore[attr-defined]
+
+    def _columns(self, with_course: bool) -> None:
+        table = self.query_one(DataTable)
+        if getattr(self, "_with_course", None) == with_course:
+            table.clear()
+            return
+        self._with_course = with_course
+        table.clear(columns=True)
+        names = [" ", "Course"] if with_course else [" "]
+        table.add_columns(*names, "On Stud.IP", "→ Saved as", "Why")
+
     def on_mount(self) -> None:
-        self.query_one(DataTable).add_columns(" ", "Course", "On Stud.IP", "→ Saved as", "Why")
+        self._columns(True)
         self.query_one("#progress", ProgressBar).display = False
         self.query_one(RichLog).display = False
         self.query_one("#plan-filter", Input).display = False
@@ -125,8 +166,8 @@ class SyncView(View):
                 done, total, f"Reading course [b]{done + 1}/{total}[/b]: {esc(clip(title, 50))}…"
             )
 
-        try:
-            with self.client() as client, State(paths.state_db()) as state:
+        try:  # two retries (3 s): offline shows quickly, a hiccup is still survived
+            with self.client(max_retries=2) as client, State(paths.state_db()) as state:
                 plan = build_plan(client, self.cfg, state, on_course=progress)
                 complete = (  # every configured course listed all its files
                     not plan.errors
@@ -145,7 +186,7 @@ class SyncView(View):
         except ApiError as exc:
             self.idle()
             self.check_login(exc)
-            self.app.call_from_thread(self.status, f"[red]✗ {esc(exc)}[/red]")
+            self.app.call_from_thread(self.status, error_text(exc))
             return
         self.idle()
         self.app.call_from_thread(self.show_plan, plan)
@@ -156,9 +197,14 @@ class SyncView(View):
         # Back from a finished or stopped run: the table again, not the old log.
         self.query_one("#progress", ProgressBar).display = False
         self.query_one(RichLog).display = False
-        self.query_one(DataTable).display = True
         table = self.query_one(DataTable)
-        table.clear()
+        # One course in the table: the course column only repeats it.
+        courses_shown = {
+            p.course.id
+            for p in plan.plans
+            if any(self.show_skipped or a.kind is not Kind.SKIP for a in p.actions)
+        }
+        self._columns(len(courses_shown) > 1)
         self.row_actions: list[Action] = []
 
         def order(a: Action) -> int:  # problems first, then what needs a look
@@ -171,9 +217,15 @@ class SyncView(View):
         query = self.query_one("#plan-filter", Input).value.casefold().strip()
         matched = 0
         start = self.page * self.page_size
+        programs = 0
         for course_plan in plan.plans:
             name = course_plan.course.name or course_plan.course.target
+            # the local folder name is short and the one you know ("Analysis I")
+            short = Path(course_plan.course.target).name or name
+            exclude = self.cfg.course_exclude(course_plan.course)
             for a in sorted(course_plan.actions, key=order):
+                if a.file is not None and a.kind is not Kind.SKIP and is_program(a.file.name):
+                    programs += 1
                 if a.kind is Kind.SKIP and not self.show_skipped:
                     continue
                 remote = f"{a.file.folder_path}/{a.file.name}".lstrip("/") if a.file else ""
@@ -184,17 +236,29 @@ class SyncView(View):
                 if not start < matched <= start + self.page_size:
                     continue
                 note, note_style = why(a)
+                if (
+                    a.kind is Kind.SKIP
+                    and a.file is not None
+                    and a.reason in EXCLUSIONS
+                    and (detail := exclusion_detail(a.file, exclude))
+                ):
+                    note = f"{a.reason}: {detail}"
                 flagged = is_default_routed(a)
                 row_style = "yellow" if flagged else ("dim" if a.kind is Kind.SKIP else "")
                 self.row_actions.append(a)
-                table.add_row(
-                    Text("!" if flagged else SYMBOL[a.kind], style=STYLE[a.kind]),
-                    Text(clip(name, 24), style=row_style or course_color(course_plan.course.id)),
-                    Text(clip(remote, 40), style=row_style),
+                cells = [Text("!" if flagged else SYMBOL[a.kind], style=STYLE[a.kind])]
+                if self._with_course:
+                    color = row_style or course_color(course_plan.course.id)
+                    cells.append(Text(clip(short, 20), style=color))
+                cells += [
+                    Text(clip(remote, 34), style=row_style),
                     Text(clip(local, 40), style=row_style),
                     Text(note, style=note_style),
-                )
+                ]
+                table.add_row(*cells)
         self._matched_rows = matched
+        table.display = bool(self.row_actions)  # empty: the status says it all
+        self.refresh_bindings()
         todo = self._todo()
         sem = plan.semester.title if plan.semester else "all semesters"
         lines: list[str] = []
@@ -235,10 +299,15 @@ class SyncView(View):
                 "[dim](deleted, or you left it - your files stay; Courses (c): x removes it"
                 " from the config)[/dim]"
             )
+        if programs:
+            lines.append(
+                f"[dim]⚙ {esc(programs)} program file(s) (.exe, scripts …) - downloaded, "
+                "never opened from here[/dim]"
+            )
         if plan.unconfigured:
             lines.append(
                 f"[yellow][b]{len(plan.unconfigured)}[/b] new course(s) not set up yet[/yellow] "
-                "[dim]- c on the home screen[/dim]"
+                "[dim]- c sets them up[/dim]"
             )
         if matched > self.page_size:
             lines.append(
@@ -290,14 +359,36 @@ class SyncView(View):
             return
         action = rows[index]
         file = action.file
-        body = f"Target: {action.dest or ''}\nReason: {action.reason or ''}"
+        course = self.cfg.courses.get(action.course_id)
+        reason = self._explain(action)
+        body = f"Target: {action.dest or ''}\nWhy: {reason}"
         if file:
+            label = (course.name or course.target) if course else action.course_id
             body = (
-                f"Course: {file.course_id}\nSource: {file.folder_path}/{file.name}\n"
-                f"Size: {file.size} bytes\nMIME: {file.mime_type}\n"
-                f"Changed: {file.chdate.isoformat()}\nDescription: {file.description}\n" + body
+                f"Course: {label}\nSource: {file.folder_path}/{file.name}\n"
+                f"Size: {size_text(file.size)}\nMIME: {file.mime_type}\n"
+                f"Changed: {file.chdate.astimezone():%d.%m.%Y %H:%M}\n"
+                f"Description: {file.description or '-'}\n" + body
             )
         self.app.push_screen(DetailScreen(body))
+
+    def _explain(self, action: Action) -> str:
+        """Why the file goes where it goes, as a sentence (the details dialog)."""
+        course = self.cfg.courses.get(action.course_id)
+        file = action.file
+        if action.kind is Kind.SKIP and file is not None and course is not None:
+            detail = exclusion_detail(file, self.cfg.course_exclude(course))
+            return f"not downloaded: {action.reason}" + (f" ({detail})" if detail else "")
+        if is_default_routed(action) and file is not None and course is not None:
+            folder = file.folder_path.strip("/").split("/")[-1] if file.folder_path else ""
+            where = f'the Stud.IP folder "{folder}"' if folder else "the course's top folder"
+            return (
+                f"no rule of yours matched, and neither {where} nor the file name says what "
+                f"the file is (slides, exercises, exams …) - so it goes to the default folder "
+                f"{self.cfg.course_default_target(course)}. + adds a rule, b reports it."
+            )
+        text, _ = why(action)
+        return text or action.reason or "-"
 
     def _todo(self) -> int:
         if not self.plan:
@@ -547,7 +638,7 @@ class SyncView(View):
             return
         except ApiError as exc:
             self.check_login(exc)
-            self.app.call_from_thread(self.status, f"[red]✗ {esc(exc)}[/red]")
+            self.app.call_from_thread(self.status, error_text(exc))
             self.running = False
             return
         self.running = False
@@ -555,6 +646,7 @@ class SyncView(View):
 
     def _prepare_run(self, total: int) -> None:
         self.query_one(DataTable).display = False
+        self.refresh_bindings()
         bar = self.query_one("#progress", ProgressBar)
         bar.display = True
         bar.update(total=total, progress=0)
@@ -640,3 +732,4 @@ class SyncView(View):
             "retried next time"
         )
         self.app.refresh_home(remote_changed=True)  # type: ignore[attr-defined]
+        self.refresh_bindings()

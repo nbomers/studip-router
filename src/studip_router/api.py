@@ -61,6 +61,10 @@ class AuthFailed(ApiError):
     pass
 
 
+class Unreachable(ApiError):
+    """No answer at all: offline, DNS, VPN needed, server down (after the retries)."""
+
+
 def _parse_dt(value: str | None) -> datetime | None:
     if not value:
         return None
@@ -204,7 +208,7 @@ class StudipClient:
                 response = self._http.send(request, stream=stream)
             except httpx.TransportError as exc:
                 if attempt == self._max_retries:
-                    raise ApiError(f"network error for {url}: {exc}") from exc
+                    raise Unreachable(f"network error for {url}: {exc}") from exc
                 delay = 2**attempt
                 log.warning("network error (%s), retrying in %ss", exc, delay)
                 self._sleep(delay)

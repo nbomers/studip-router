@@ -327,6 +327,7 @@ class SettingRow(Widget, can_focus=True):
 
     def __init__(self, setting: Setting, value: Any) -> None:
         super().__init__()
+        self.inactive = ""  # why the value has no effect right now ("" = it has)
         self.setting = setting
         self.value = value
         self._spans: list[tuple[int, int, Any]] = []
@@ -370,7 +371,9 @@ class SettingRow(Widget, can_focus=True):
         for value, label in self.setting.options:
             start = len(text)
             selected = value == self.value
-            if selected:
+            if selected and self.inactive:  # kept, but greyed: it does nothing now
+                text.append(f" {label} ", style="bold dim reverse")
+            elif selected:
                 text.append(f" {label} ", style=f"bold black on {accent}")
             else:
                 text.append(f" {label} ", style="dim" if not focused else "")
@@ -378,6 +381,8 @@ class SettingRow(Widget, can_focus=True):
             text.append(" ")
         if self._index() == -1:
             text.append(f" (custom: {self.value})", style="italic dim")
+        if self.inactive:
+            text.append(f" {self.inactive}", style="italic dim")
         self._help(text, focused)
         return text
 
@@ -529,6 +534,7 @@ class SettingsScreen(Screen):
     def on_mount(self) -> None:
         self.query_one("#advanced").display = False
         self.refresh_account()
+        self.refresh_inactive()
         self.query(SettingRow).first().focus(scroll_visible=False)
         self.query_one("#settings").scroll_home(animate=False)
 
@@ -539,6 +545,14 @@ class SettingsScreen(Screen):
         toggle.refresh()
         if toggle.open:
             self.query_one("#settings").scroll_to_widget(toggle, top=True, animate=False)
+
+    def refresh_inactive(self) -> None:
+        """Notifications only come from background syncs: grey them while it is off."""
+        rows = {r.setting.label: r for r in self.query(SettingRow)}
+        if "notifications" in rows and "auto-sync" in rows:
+            off = not rows["auto-sync"].value
+            rows["notifications"].inactive = "(only with auto-sync)" if off else ""
+            rows["notifications"].refresh()
 
     def refresh_account(self) -> None:
         cfg: Config = self.app.cfg  # type: ignore[attr-defined]
@@ -652,6 +666,7 @@ class SettingsScreen(Screen):
                 self.notify(f"Auto-sync: {esc(exc)}", severity="error")
                 return
             row.set_value(minutes)
+            self.refresh_inactive()
             self.notify("Auto-sync " + (f"every {esc(minutes)} min" if minutes else "turned off"))
 
         question = (

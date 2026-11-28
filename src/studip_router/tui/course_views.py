@@ -33,7 +33,7 @@ from ..wizard import (
     local_course_folders,
     propose_target,
 )
-from .common import EXCLUDE, NEW_FOLDER, View, clip, plural
+from .common import EXCLUDE, NEW_FOLDER, View, clip, error_text, plural
 from .widgets import (
     ChoiceScreen,
     ConfirmScreen,
@@ -80,7 +80,7 @@ class CoursesView(View):
         except ApiError as exc:
             self.idle()
             self.check_login(exc)
-            self.app.call_from_thread(self.status, f"[red]{esc(exc)}[/red]")
+            self.app.call_from_thread(self.status, error_text(exc))
             return
         label = sem.title if sem else "all semesters"
         self.idle()
@@ -327,7 +327,7 @@ class SemesterView(View):
         except ApiError as exc:
             self.idle()
             self.check_login(exc)
-            self.app.call_from_thread(self.status, f"[red]{esc(exc)}[/red]")
+            self.app.call_from_thread(self.status, error_text(exc))
             return
         self.idle()
         self.app.call_from_thread(self.show, change)

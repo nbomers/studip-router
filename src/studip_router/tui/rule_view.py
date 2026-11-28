@@ -31,7 +31,7 @@ from ..suggest import (
     suggest_rules,
 )
 from ..tomlwrite import append_blocks, rule_block
-from .common import View, clip, plural
+from .common import View, clip, error_text, plural
 from .widgets import (
     ConfirmScreen,
     course_color,
@@ -111,6 +111,7 @@ class RulesView(View):
     def load(self) -> None:
         found: list[tuple[str, Suggestion]] = []
         self.skipped = []
+        self.defaulted: dict[tuple[str, str], int] = {}
         try:
             with self.client() as client:
                 active = [c for c in self.cfg.courses.values() if not c.exclude]
@@ -134,18 +135,30 @@ class RulesView(View):
                         {r.id for r in c.rules},
                         by_name=not self.cfg.auto_route,
                         own=self.cfg.keywords,
+                        auto=self.cfg.auto_route,
                     ):
                         if s.rule["match"].get("folder") not in known:
                             found.append((c.id, s))
+                    # where a rule would really help: folders whose files fall through
+                    route = build_router(self.cfg, c)
+                    for f in files:
+                        try:
+                            if route(f).by_default:
+                                top = f.folder_path.strip("/").split("/")[0] or "(top folder)"
+                                key = (c.name or c.target, top)
+                                self.defaulted[key] = self.defaulted.get(key, 0) + 1
+                        except RenameError:
+                            continue
         except ApiError as exc:
             self.idle()
             self.check_login(exc)
-            self.app.call_from_thread(self.status, f"[red]{esc(exc)}[/red]")
+            self.app.call_from_thread(self.status, error_text(exc))
             return
         self.app.call_from_thread(self.fill, found)
 
     def fill(self, found: list[tuple[str, Suggestion]]) -> None:
         self.suggestions = found
+        self.defaulted = getattr(self, "defaulted", {})
         names = {c.id: c.name or c.target for c in self.cfg.courses.values()}
         selection = self.query_one(SelectionList)
         selection.clear_options()
@@ -170,14 +183,30 @@ class RulesView(View):
             f"{plural(len(found), 'suggestion')} - [b]w[/b] adds the ticked ones "
             "[dim](Space ticks)[/dim]"
             if found
-            else "[green]✓ No new suggestions[/green] [dim]- your Stud.IP folders are covered[/dim]"
+            else "[green]✓ No new suggestions[/green] [dim]- automatic sorting and your rules "
+            "cover the folders it can recognise[/dim]"
         )
+        for (course, folder), count in sorted(self.defaulted.items(), key=lambda kv: -kv[1])[:5]:
+            text += (
+                f"\n[yellow]! {esc(clip(course, 28))}: {esc(count)} file(s) in "
+                f"“{esc(clip(folder, 30))}” go to the default folder[/yellow] "
+                "[dim]- Preview (p), then + on a file adds a rule for them[/dim]"
+            )
         if self.skipped:
             skipped = ", ".join(clip(name, 30) for name, _ in self.skipped)
             reasons = {why for _, why in self.skipped}
             reason = reasons.pop() if len(reasons) == 1 else "details in the log"
             text += f"\n[dim]◎ not looked at: {esc(skipped)} ({esc(reason)})[/dim]"
         self.status(text)
+        selection.display = bool(found)  # no empty box under "No new suggestions"
+        self.refresh_bindings()
+        if found:  # Space ticks right away, not the tab bar's first
+            selection.focus()
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "write":
+            return bool(self.suggestions)
+        return True
 
     def action_write(self) -> None:
         chosen = self.query_one(SelectionList).selected

@@ -182,6 +182,8 @@ async def test_courses_toggle_and_add(course_dir: Path, root: Path) -> None:
 @respx.mock
 async def test_rules_suggest_and_test(course_dir: Path) -> None:
     install(respx.mock)
+    cfg_file = Path(paths.config_file())  # with automatic sorting they change nothing
+    cfg_file.write_text(cfg_file.read_text().replace("[sync]\n", "[sync]\nauto_route = false\n"))
     app = StudipRouterApp()
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.press("r")

@@ -179,8 +179,8 @@ class View(Screen):
     def cfg(self) -> Config:
         return self.app.cfg  # type: ignore[attr-defined]
 
-    def client(self) -> StudipClient:
-        return self.app.make_client()  # type: ignore[attr-defined]
+    def client(self, **options: float) -> StudipClient:
+        return self.app.make_client(**options)  # type: ignore[attr-defined]
 
     def check_login(self, exc: ApiError) -> None:
         """From a worker: a rejected login pauses auto-sync and asks for the password,
@@ -264,6 +264,23 @@ def is_default_routed(action: Action) -> bool:
     return bool(action.route and action.route.by_default and action.kind is Kind.DOWNLOAD)
 
 
+def error_text(exc: Exception) -> str:
+    """An API problem for a status line: plain words for the usual causes."""
+    from ..api import Unreachable
+
+    if isinstance(exc, Unreachable):
+        return (
+            "[red]✗ Stud.IP is not reachable[/red] - no internet, or does your university "
+            "need its VPN? [dim]Ctrl+R tries again · details in the log[/dim]"
+        )
+    return f"[red]✗ {esc(exc)}[/red]"
+
+
+def is_program(name: str) -> bool:
+    """A program or script: downloaded like any file, never opened from the UI."""
+    return Path(name).suffix.casefold() in RUNNABLE
+
+
 def why(action: Action) -> tuple[str, str]:
     """(text, style) for the "Why" column: what placed the file, or what went wrong."""
     route = action.route
@@ -272,10 +289,13 @@ def why(action: Action) -> tuple[str, str]:
     if action.kind is Kind.SKIP:
         return action.reason or "skipped", "dim"
     if is_default_routed(action):
-        return "nothing matched", "yellow"
+        program = " · program" if action.file and is_program(action.file.name) else ""
+        return f"nothing matched{program}", "yellow"
     extra = f" · {action.reason or action.note}" if (action.reason or action.note) else ""
     if action.unzips:
         extra += " · unzip"
+    if action.file is not None and is_program(action.file.name):
+        extra += " · program"
     if route and route.rule_id and route.rule_id.startswith("auto:"):
         return f"by {route.why or 'folder name'}{extra}", "dim"
     if route and route.rule_id:
