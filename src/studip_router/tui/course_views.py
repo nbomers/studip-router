@@ -224,14 +224,24 @@ class CoursesView(View):
         if entry is None:
             return
         folders = local_course_folders(self.cfg.root)
-        proposal = propose_target(entry.course.title, folders)
-        ordered = ([proposal] if proposal else []) + [f for f in folders if f != proposal]
-        choices: list[tuple[str, str]] = [
-            (f, f"{esc(f)}  [dim](suggested)[/dim]" if f == proposal else esc(f)) for f in ordered
-        ]
+        # Folders other active courses sync into: offered last, marked, and only after
+        # a question - two courses in one folder mix their files.
+        used: dict[str, str] = {}
+        for cid, other in self.cfg.courses.items():
+            if cid != entry.course.id and not other.exclude and other.target:
+                used.setdefault(other.target, other.name or other.target)
+        free = [f for f in folders if f not in used]
+        proposal = propose_target(entry.course.title, free)
         new_folder = course_folder_name(entry.course.title)
-        if new_folder not in folders:
+        choices: list[tuple[str, str]] = []
+        if proposal:
+            choices.append((proposal, f"{esc(proposal)}  [dim](suggested)[/dim]"))
+        if new_folder not in folders:  # without a suggestion the safe choice comes first
             choices.append((NEW_FOLDER, f"[green]+ new folder[/green] {esc(new_folder)}"))
+        choices += [(f, esc(f)) for f in free if f != proposal]
+        choices += [
+            (f, f"[dim]{esc(f)}  (used by {esc(used[f])})[/dim]") for f in folders if f in used
+        ]
         choices.append((EXCLUDE, "[dim]don't sync this course[/dim]"))
 
         def chosen(folder: str | None) -> None:
@@ -239,6 +249,23 @@ class CoursesView(View):
                 return
             if folder == EXCLUDE:
                 self._save(entry.course.id, name=entry.course.title, exclude=True)
+                return
+            if folder in used:
+
+                def confirmed(ok: bool | None) -> None:
+                    if ok:
+                        self._save(
+                            entry.course.id, name=entry.course.title, target=folder, exclude=None
+                        )
+
+                self.app.push_screen(
+                    ConfirmScreen(
+                        f"{esc(folder)} already belongs to {esc(used[folder])}",
+                        "Both courses' files would mix in one folder. Use it anyway?",
+                        default=False,
+                    ),
+                    confirmed,
+                )
                 return
             if folder == NEW_FOLDER:
                 try:

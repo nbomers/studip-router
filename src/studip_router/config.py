@@ -112,6 +112,15 @@ class Config:
     def course_default_target(self, course: CourseConfig) -> str:
         return course.default_target or self.default_target
 
+    def shared_course_dirs(self) -> dict[Path, list[str]]:
+        """Folders that more than one active course syncs into: their files would mix."""
+        by_dir: dict[Path, list[str]] = {}
+        for course in self.courses.values():
+            if course.exclude or not course.target:
+                continue
+            by_dir.setdefault(self.course_dir(course), []).append(course.name or course.id)
+        return {d: names for d, names in by_dir.items() if len(names) > 1}
+
     def course_exclude(self, course: CourseConfig) -> ExcludeConfig:
         """Global exclusions extended (and size limit overridden) by the course's own."""
         own = course.exclude_files
