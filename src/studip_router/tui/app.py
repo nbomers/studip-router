@@ -543,6 +543,9 @@ class StudipRouterApp(App):
     .question { text-style: bold; margin-bottom: 1; }
     .detail { color: $text-muted; margin-bottom: 1; }
     .buttons { height: auto; align-horizontal: right; margin-top: 1; }
+    .switch-row { height: auto; margin-top: 1; }
+    .switch-label { width: 1fr; padding: 1 1 0 1; }
+    #unis { height: auto; max-height: 8; max-width: 80; }
     .buttons Button { margin-left: 2; }
     .dim { color: $text-muted; }
     .error { color: $error; }
@@ -667,8 +670,17 @@ class StudipRouterApp(App):
             try:
                 auth.set_password(cfg.base_url, cfg.username, password)
             except auth.AuthError as exc:
-                self.notify(str(exc), severity="error", timeout=20)
-                return
+                if auth.keychain_problem() is None:  # a keychain exists but refused
+                    self.notify(str(exc), severity="error", timeout=20)
+                    return
+                # no keychain at all: use the password for this run, ask at the next start
+                auth.remember_for_session(cfg.base_url, cfg.username, password)
+                self.notify(
+                    "No keychain on this computer: the password is used until you quit "
+                    "and asked for at the next start.",
+                    severity="warning",
+                    timeout=10,
+                )
             paths.auth_pause_file().unlink(missing_ok=True)  # resume auto-sync
             self.refresh_home(remote_changed=True)
             then()

@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
+from typing import Any
 
 from .config import DEFAULT_COURSE_FOLDERS
 from .fsutil import is_ignored, nfc, sanitize_filename
@@ -160,6 +161,9 @@ def render_config(
     courses: list[CourseChoice],
     default_target: str = "Sonstiges",
     course_folders: tuple[str, ...] = DEFAULT_COURSE_FOLDERS,
+    *,
+    notify: bool = True,
+    skip_large: bool = True,
 ) -> str:
     lines = [
         "# studip-router configuration - see config.example.toml for all options.",
@@ -176,6 +180,19 @@ def render_config(
         "# Subfolders of every course folder the setup or `c` creates:",
         "course_folders = [" + ", ".join(value(f) for f in course_folders) + "]",
         "create_missing_dirs = false",
+        "# A file changed on Stud.IP: keep the old one, save the new one as name_v2.pdf",
+        'on_update = "version"',
+        "unzip = false  # true: extract downloaded .zip archives",
+        f"notify = {'true' if notify else 'false'}  # desktop notification after background syncs",
+    ]
+    if not skip_large:
+        lines += [
+            "",
+            "[sync.exclude]  # download videos and large files too",
+            "mime = []",
+            "max_size_mb = 0",
+        ]
+    lines += [
         "",
         "# Courses are keyed by their Stud.IP ID; `name` is only a label.",
         "# Add [[courses.<id>.rules]] blocks (or run `studip rules suggest`) to route files.",
@@ -317,10 +334,63 @@ def detect_course_folders(course_dirs: list[Path]) -> tuple[str, ...] | None:
     return tuple(common) or None
 
 
+# Words in front of the subject that make course folder names long without telling
+# courses apart: "Einführung in die Programmierung" -> "Programmierung".
+_TITLE_PREFIXES = re.compile(
+    r"^(?:(?:einführung|einfuehrung|grundlagen|grundkurs)\s+(?:in\s+)?(?:die|den|das|der)?\s*"
+    r"|introduction\s+to\s+(?:the\s+)?"
+    r"|(?:vorlesung|übung|uebung|seminar|tutorium|praktikum|proseminar|lecture)\s*[:\-]\s*"
+    r")",
+    re.I,
+)
+_TYPE_SUFFIX = re.compile(r"\s*\((?:V|Ü|VÜ|V\+Ü|S|P|Ue|VL|SE|PS|HS|Ü\+V)\)\s*$", re.I)
+_AUDIENCE = re.compile(r"\s+für\s+\S*(?::innen|\*innen|Innen)\S*$")  # "für Informatiker:innen"
+MAX_FOLDER_NAME = 40
+
+
 def course_folder_name(title: str) -> str:
-    """Folder name for a course: its title without a short type suffix like "(V)"."""
-    name = re.sub(r"\s*\((?:V|Ü|VÜ|V\+Ü|S|P|Ue|VL)\)\s*$", "", title.strip(), flags=re.I)
+    """A short folder name for a course: the subject, without type suffixes like "(V)",
+    lead-ins like "Einführung in die" and audiences like "für Informatiker:innen"."""
+    name = _TYPE_SUFFIX.sub("", title.strip())
+    name = _AUDIENCE.sub("", name)
+    short = _TITLE_PREFIXES.sub("", name, count=1).strip(" :-")
+    if len(short) >= 3:
+        name = short[:1].upper() + short[1:]
+    if len(name) > MAX_FOLDER_NAME:  # cut at a word, never inside one
+        cut = name[:MAX_FOLDER_NAME].rsplit(" ", 1)[0]
+        name = cut if len(cut) >= 10 else name[:MAX_FOLDER_NAME]
+        words = name.split(" ")
+        while len(words) > 1 and words[-1].casefold() in STOPWORDS | {"deren", "mit", "von"}:
+            words.pop()  # "... der Physik und" -> "... der Physik"
+        name = " ".join(words)
+    name = name.strip(" ,;:-")
     return sanitize_filename(name or title)
+
+
+def offered_courses(client: Any, user_id: str) -> tuple[list[Any], Any, Any]:
+    """Courses the setup offers: the current semester's and, shortly before the next
+    one starts, the next semester's too (setup in September: the winter courses).
+
+    Returns (courses, current semester, upcoming semester or None).
+    """
+    from .sync import upcoming_semester
+
+    current = client.current_semester()
+    upcoming = upcoming_semester(client, current)
+    courses = [
+        c
+        for c in client.courses(user_id)
+        if c.runs_in(current) or (upcoming is not None and c.runs_in(upcoming))
+    ]
+    return sorted(courses, key=lambda c: c.title.casefold()), current, upcoming
+
+
+def newest_semester_course(course: Any, current: Any, upcoming: Any) -> bool:
+    """True for a course of the newest offered semester (or without a semester)."""
+    if course.start_semester is None:
+        return True
+    newest = upcoming or current
+    return bool(course.runs_in(newest))
 
 
 def create_course_folder(root: Path, name: str, subfolders: tuple[str, ...]) -> Path:

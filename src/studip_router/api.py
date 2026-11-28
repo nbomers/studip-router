@@ -71,6 +71,31 @@ def _parse_dt(value: str | None) -> datetime | None:
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
+# Where a Stud.IP page path starts: everything from here on is not the base address.
+_PAGE_MARKERS = ("/dispatch.php", "/index.php", "/plugins.php", "/jsonapi.php", "/api.php")
+
+
+def normalize_base_url(text: str) -> str:
+    """The base address from what people paste: a browser URL of any Stud.IP page.
+
+    ``studip.uni.de/dispatch.php/start?x=1`` -> ``https://studip.uni.de``; a
+    sub-path the installation lives under (``/studip``) is kept.
+    """
+    url = text.strip()
+    if not url:
+        return url
+    if "://" not in url:
+        url = "https://" + url
+    parts = urlsplit(url)
+    path = parts.path
+    lowered = path.casefold()
+    cut = min((i for m in _PAGE_MARKERS if (i := lowered.find(m)) >= 0), default=len(path))
+    path = path[:cut].rstrip("/")
+    if path.casefold().endswith("/public"):  # the web root some installs expose
+        path = path[: -len("/public")]
+    return f"{parts.scheme}://{parts.netloc}{path}"
+
+
 def base_url_problem(url: str) -> str | None:
     """Why ``url`` must not receive the password, or None if it is fine.
 
