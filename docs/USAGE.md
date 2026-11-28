@@ -56,7 +56,7 @@ Right the settings — saved immediately, comments in the config file are kept.<
 <summary><b>More screenshots</b>: rule suggestions, courses, sync</summary>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/nbomers/studip-router/main/docs/screenshots/rule-suggestions.svg" width="49%" alt="Rule suggestions derived from folder names">
+  <img src="https://raw.githubusercontent.com/nbomers/studip-router/main/docs/screenshots/rule-suggestions.svg" width="49%" alt="Rules screen: no rule needed where automatic sorting already works; folders whose files land in the default folder are listed">
   <img src="https://raw.githubusercontent.com/nbomers/studip-router/main/docs/screenshots/courses.svg" width="49%" alt="Course list with sync status">
 </p>
 <p align="center">

@@ -399,11 +399,19 @@ HELP = """\
   b          preview: report a file sorted wrong (you send it)
   d          preview: full paths and metadata (Ctrl+Y copies)
   /          preview: filter by course or path
+  v          preview: show / hide files that are not downloaded
+  i          preview: never download this file (again: download it)
+  c          preview: set up new courses
   v          announcements: switch list / text on small screens
   u          settings: undo last change
   Enter      size limit: enter a custom MB value
   Ctrl+R     sync: list again
   ← →        change a setting (saved at once)
+
+[b]Setup[/b]
+  ↓          from the address field into the list of universities
+  r          course step: rename the new folder of a course
+  a          course step: tick all / none
 """
 
 
