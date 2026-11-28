@@ -17,11 +17,11 @@ from rich.prompt import Confirm, Prompt
 from rich.table import Table
 from rich.text import Text
 
-from . import __version__, auth, new_version, paths, report
+from . import __version__, auth, instances, new_version, paths, report
 from . import cli_accounts as cli_accounts  # register commands
 from . import cli_rules as cli_rules  # register commands
 from . import cli_services as cli_services  # register commands
-from .api import ApiError, AuthFailed, StudipClient
+from .api import ApiError, AuthFailed, StudipClient, base_url_problem, normalize_base_url
 from .cli_context import OPTS as OPTS
 from .cli_context import ConfigOpt as ConfigOpt
 from .cli_context import CourseOpt as CourseOpt
@@ -69,6 +69,8 @@ from .wizard import (
     home_path,
     local_course_folders,
     new_root,
+    newest_semester_course,
+    offered_courses,
     propose_target,
     render_config,
 )
@@ -121,22 +123,24 @@ def init_cmd(
     if path.exists() and not force:
         raise fail(f"{path} exists; edit it with `studip config edit` or use --force")
     console.print("[bold]studip-router setup[/bold]  [dim]Enter accepts the suggestion[/dim]\n")
-    base_url = Prompt.ask("Stud.IP address of your university").strip().rstrip("/")
-    if base_url and not base_url.startswith(("https://", "http://")):
-        base_url = "https://" + base_url
-    username = Prompt.ask("Username")
+    typed = Prompt.ask("Your university or its Stud.IP address").strip()
+    if typed and not any(ch in typed for ch in "./:") and (hits := instances.search(typed)):
+        typed = hits[0][1]
+        console.print(f"  [dim]→ {esc(hits[0][0])}: {esc(typed)}[/dim]")
+    base_url = normalize_base_url(typed)
+    if problem := base_url_problem(base_url):
+        raise fail(f"the address {problem}", 2)
+    username = Prompt.ask("Username (your university login)")
     password = getpass.getpass("Password (stored in the keychain): ")
     try:
         with StudipClient(base_url, username, password) as client:
             me = client.me()
-            semester = client.current_semester()
-            courses = [c for c in client.courses(me["id"]) if c.runs_in(semester)]
+            courses, current, upcoming = offered_courses(client, me["id"])
     except ApiError as exc:
         raise fail(str(exc), 3) from None
-    courses.sort(key=lambda c: c.title.casefold())
-    console.print(
-        f"[green]✓[/green] Login works. {len(courses)} courses in {esc(semester.title)}.\n"
-    )
+    semester = upcoming or current  # shortly before a semester: name the folder after it
+    where = esc(current.title) + (f" and {esc(upcoming.title)}" if upcoming else "")
+    console.print(f"[green]✓[/green] Login works. {len(courses)} courses in {where}.\n")
 
     home = Path.home()
     with console.status("Looking for your course folders..."):
@@ -169,7 +173,8 @@ def init_cmd(
     )
     choices = []
     for course, proposal in zip(courses, proposals, strict=True):
-        suggestion = proposal or (course_folder_name(course.title) if fresh_start else "-")
+        new_course = fresh_start or newest_semester_course(course, current, upcoming)
+        suggestion = proposal or (course_folder_name(course.title) if new_course else "-")
         target = Prompt.ask(f"  [bold]{esc(course.title)}[/bold]", default=suggestion).strip()
         choices.append(
             CourseChoice(

@@ -115,6 +115,13 @@ def _check_paths(cfg: Config) -> Iterator[Check]:
             )
         else:
             yield Check(f"course {label}", Level.OK, str(directory))
+    for directory, names in cfg.shared_course_dirs().items():
+        yield Check(
+            "shared folder",
+            Level.WARN,
+            f"{len(names)} courses sync into {directory}: {', '.join(names)} - their files "
+            "mix. Courses (c): Enter gives each its own folder",
+        )
     if "Mobile Documents" in str(cfg.root):
         evicted = sum(
             1
@@ -193,7 +200,11 @@ def _check_schedule() -> Iterator[Check]:
     except OSError:
         return
     if not st.installed:
-        yield Check("auto-sync", Level.INFO, "not installed (studip schedule install)")
+        yield Check(
+            "auto-sync",
+            Level.INFO,
+            "off - turn it on in Settings (,) or with `studip schedule install`",
+        )
         return
     level = Level.OK if st.loaded else Level.WARN
     every = f"every {st.interval_minutes} min" if st.interval_minutes else "installed"

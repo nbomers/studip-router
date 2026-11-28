@@ -6,6 +6,36 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- Adding a course on the courses screen no longer preselects another course's
+  folder (Enter mixed two courses' files); such folders are marked "used by …"
+  and need a confirmation. The doctor warns about two courses in one folder.
+- Setup in the semester break offers the next semester's courses (and names the
+  folder after it) instead of only the ending semester's.
+- A Stud.IP address copied from the browser (`…/dispatch.php/start`) is cut to its
+  base; a 404 from a wrong address no longer claims the JSON:API is disabled.
+- Without an OS keychain the setup saves the config and asks for the password at
+  each start instead of failing after the last step.
+
+### Added
+- Setup: pick the university from 37 Stud.IP installations (checked 2026-11-28,
+  source: studip.de/nutzen); short, editable course folder names; a fourth step
+  with auto-sync (off by default), notifications and the size limit.
+- Sync preview: reasons for skipped files ("type video/mp4", "350 MB > limit
+  200 MB"), programs marked, a sentence in the details on why a file lands in the
+  default folder; `c` sets up new courses from the preview.
+
+### Changed
+- Sync preview: no course column for a single course, a shorter footer, row keys
+  only where there is a row, no empty table when everything is up to date.
+- Offline: the home status fails after one try (10 s), the preview after two
+  retries; the message names the likely cause (internet, VPN).
+- Rule suggestions that only repeat automatic sorting are left out; the rules
+  screen lists the Stud.IP folders whose files fall through instead.
+- Rule tester: MIME from the file name, size 1 MB, date defaults to today.
+- Home: the next-step card gives way below 26 rows; settings grey out
+  notifications while auto-sync is off; dates over half a year away show the year.
+
 ## [0.5.0] - 2026-11-06
 
 ### Audit follow-up

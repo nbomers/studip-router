@@ -195,6 +195,13 @@ class HomeScreen(Screen):
     def on_screen_resume(self) -> None:
         self.refresh_status()
 
+    COMPACT_HEIGHT = 26  # below: the card goes, the actions (which repeat it) stay
+
+    def on_resize(self) -> None:
+        compact = self.size.height < self.COMPACT_HEIGHT
+        self.query_one("#next").display = not compact
+        self.query_one("#top").styles.height = 2 if compact else 3
+
     def refresh_status(self) -> None:
         app: StudipRouterApp = self.app  # type: ignore[assignment]
         cfg = app.cfg
@@ -415,7 +422,11 @@ class HomeScreen(Screen):
         if cfg is None:
             return
         try:
-            with app.make_client() as client, State(paths.state_db()) as state:
+            # status cards: one try, short timeout - offline must show within seconds
+            with (
+                app.make_client(max_retries=0, timeout=10) as client,
+                State(paths.state_db()) as state,
+            ):
                 sem = resolve_semester(client, cfg.semester)
                 entries, _ = list_courses(client, cfg, sem)
                 # Colours before the announcements: one course whose announcements
@@ -543,6 +554,9 @@ class StudipRouterApp(App):
     .question { text-style: bold; margin-bottom: 1; }
     .detail { color: $text-muted; margin-bottom: 1; }
     .buttons { height: auto; align-horizontal: right; margin-top: 1; }
+    .switch-row { height: auto; margin-top: 1; }
+    .switch-label { width: 1fr; padding: 1 1 0 1; }
+    #unis { height: auto; max-height: 8; max-width: 80; }
     .buttons Button { margin-left: 2; }
     .dim { color: $text-muted; }
     .error { color: $error; }
@@ -631,10 +645,11 @@ class StudipRouterApp(App):
             return
         self.open_action("comma")
 
-    def make_client(self) -> StudipClient:
+    def make_client(self, **options: float) -> StudipClient:
+        """A client for the UI; ``max_retries``/``timeout`` for answers that may fail fast."""
         assert self.cfg is not None
         password = auth.get_password(self.cfg.base_url, self.cfg.username)
-        return StudipClient(self.cfg.base_url, self.cfg.username, password)
+        return StudipClient(self.cfg.base_url, self.cfg.username, password, **options)  # type: ignore[arg-type]
 
     def open_action(self, key: str) -> None:
         factory = next((f for k, _, _, f in ACTIONS if k == key), None)
@@ -667,8 +682,17 @@ class StudipRouterApp(App):
             try:
                 auth.set_password(cfg.base_url, cfg.username, password)
             except auth.AuthError as exc:
-                self.notify(str(exc), severity="error", timeout=20)
-                return
+                if auth.keychain_problem() is None:  # a keychain exists but refused
+                    self.notify(str(exc), severity="error", timeout=20)
+                    return
+                # no keychain at all: use the password for this run, ask at the next start
+                auth.remember_for_session(cfg.base_url, cfg.username, password)
+                self.notify(
+                    "No keychain on this computer: the password is used until you quit "
+                    "and asked for at the next start.",
+                    severity="warning",
+                    timeout=10,
+                )
             paths.auth_pause_file().unlink(missing_ok=True)  # resume auto-sync
             self.refresh_home(remote_changed=True)
             then()

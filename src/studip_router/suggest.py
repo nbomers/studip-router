@@ -435,8 +435,13 @@ def suggest_rules(
     *,
     by_name: bool = True,
     own: Keywords | None = None,
+    auto: bool = False,
 ) -> list[Suggestion]:
     """One rule per top-level Stud.IP folder whose name reveals its category.
+
+    With ``auto`` (automatic sorting is on), a folder rule that would send every one
+    of its folders exactly where automatic sorting already sends them is left out:
+    it changes nothing and only freezes today's sorting into the config.
 
     With ``by_name``, files in the course root are classified by file name too, so
     that e.g. "Altklausur_2024.pdf" gets its own name-based rule. Pass False when
@@ -479,6 +484,11 @@ def suggest_rules(
         target = _local_target(category, subdirs, own)
         if target is None:
             continue
+        if auto and all(
+            (hit := auto_route(n, "", "", subdirs, own)) is not None and hit[1] == target
+            for n in names
+        ):
+            continue  # automatic sorting does this already
         rule_id = _unique(f"{category}-{_slug(pattern.strip('*').rpartition('/')[2])}", taken)
         shown = names[0] if len(names) == 1 else f"{names[0]} (+{len(names) - 1} more)"
         suggestions.append(

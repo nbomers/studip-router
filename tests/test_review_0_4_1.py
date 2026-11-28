@@ -12,7 +12,7 @@ import pytest
 import respx
 from conftest import COURSE_ID, FakeDownloads, make_config, remote
 from fake_studip import install
-from textual.widgets import DataTable
+from textual.widgets import DataTable, RichLog
 
 from studip_router import notify as notify_mod
 from studip_router import paths
@@ -260,7 +260,9 @@ async def test_enter_after_a_sync_does_not_run_the_old_plan(course_dir: Path) ->
         await pilot.press("enter")  # reloads instead of re-running the finished plan
         await _wait(pilot, lambda: view.plan is not None and not view.used)
         assert not isinstance(app.screen, ConfirmScreen)
-        assert view.query_one(DataTable).display
+        assert not view.query_one(RichLog).display  # the new plan, not the old log
+        # nothing left to do: the empty table is hidden, the status says "up to date"
+        assert view.query_one(DataTable).display == bool(view.row_actions)
         with State(paths.state_db()) as state:
             assert state.pending_failures() == 0
 
@@ -308,6 +310,9 @@ def test_setup_says_when_the_json_api_is_off() -> None:
 
     respx.get("https://studip.example.edu/jsonapi.php/v1/discovery").mock(
         return_value=httpx.Response(404)
+    )
+    respx.get("https://studip.example.edu/index.php").mock(
+        return_value=httpx.Response(200, text="<title>Stud.IP - Start</title>")
     )
     assert "not enabled the JSON:API" in _diagnose("https://studip.example.edu")
 

@@ -184,6 +184,25 @@ def exclusion_reason(file: RemoteFile, rules: ExcludeConfig) -> SkipReason | Non
     return None
 
 
+def exclusion_detail(file: RemoteFile, rules: ExcludeConfig) -> str:
+    """Which exclusion hit, in words ("video/mp4", "350 MB > 200 MB"); "" if none."""
+    name = nfc(file.name).casefold()
+    if glob := next((g for g in rules.globs if fnmatch.fnmatchcase(name, nfc(g).casefold())), None):
+        return f"name matches {glob}"
+    mime = file.mime_type.lower()
+    if pattern := next((m for m in rules.mime if fnmatch.fnmatchcase(mime, m.lower())), None):
+        return f"type {file.mime_type} ({pattern})"
+    if rules.max_size_mb and file.size > rules.max_size_mb * 1024 * 1024:
+        return f"{file.size / 1024**2:.0f} MB > limit {rules.max_size_mb:g} MB"
+    for part in (p for p in file.folder_path.split("/") if p):
+        folded = nfc(part).casefold()
+        if glob := next(
+            (g for g in rules.folders if fnmatch.fnmatchcase(folded, nfc(g).casefold())), None
+        ):
+            return f"Stud.IP folder {part} ({glob})"
+    return ""
+
+
 class _Claims:
     """Paths that are taken: existing files, state entries and this run's targets."""
 
