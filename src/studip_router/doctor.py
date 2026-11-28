@@ -115,6 +115,13 @@ def _check_paths(cfg: Config) -> Iterator[Check]:
             )
         else:
             yield Check(f"course {label}", Level.OK, str(directory))
+    for directory, names in cfg.shared_course_dirs().items():
+        yield Check(
+            "shared folder",
+            Level.WARN,
+            f"{len(names)} courses sync into {directory}: {', '.join(names)} - their files "
+            "mix. Courses (c): Enter gives each its own folder",
+        )
     if "Mobile Documents" in str(cfg.root):
         evicted = sum(
             1
