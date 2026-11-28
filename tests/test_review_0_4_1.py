@@ -309,6 +309,9 @@ def test_setup_says_when_the_json_api_is_off() -> None:
     respx.get("https://studip.example.edu/jsonapi.php/v1/discovery").mock(
         return_value=httpx.Response(404)
     )
+    respx.get("https://studip.example.edu/index.php").mock(
+        return_value=httpx.Response(200, text="<title>Stud.IP - Start</title>")
+    )
     assert "not enabled the JSON:API" in _diagnose("https://studip.example.edu")
 
 
