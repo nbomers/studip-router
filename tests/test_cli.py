@@ -84,6 +84,11 @@ def test_rules_test_offline(setup: Path) -> None:
 @respx.mock
 def test_rules_suggest_write(setup: Path) -> None:
     install(respx.mock)
+    cfg_file = Path(paths.config_file())
+    # automatic sorting on: these folder rules would change nothing - not offered
+    run("rules", "suggest", "--write", "--yes")
+    assert "slides-folien" not in cfg_file.read_text()
+    cfg_file.write_text(cfg_file.read_text().replace("[sync]\n", "[sync]\nauto_route = false\n"))
     result = run("rules", "suggest", "--write", "--yes")
     assert result.exit_code == 0, result.output
     text = Path(paths.config_file()).read_text()

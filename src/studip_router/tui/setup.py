@@ -299,7 +299,8 @@ class SetupScreen(Screen):
     def _status(self, text: str) -> None:
         status = self.query_one("#status", Static)
         status.update(text)
-        status.scroll_visible()  # small terminals: never below the fold
+        # small terminals: the message and the button right below it stay in view
+        self.query_one("#connect", Button).scroll_visible(animate=False)
 
     def _hide_busy(self) -> None:
         self.query_one("#busy", ProgressBar).display = False

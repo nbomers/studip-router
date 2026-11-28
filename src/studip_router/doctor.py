@@ -200,7 +200,11 @@ def _check_schedule() -> Iterator[Check]:
     except OSError:
         return
     if not st.installed:
-        yield Check("auto-sync", Level.INFO, "not installed (studip schedule install)")
+        yield Check(
+            "auto-sync",
+            Level.INFO,
+            "off - turn it on in Settings (,) or with `studip schedule install`",
+        )
         return
     level = Level.OK if st.loaded else Level.WARN
     every = f"every {st.interval_minutes} min" if st.interval_minutes else "installed"

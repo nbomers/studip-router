@@ -210,3 +210,211 @@ def test_session_password_without_keychain(monkeypatch) -> None:
         assert auth.get_password(BASE, "nobody") == "secret"
     finally:
         auth._session.clear()
+
+
+# -- screens: sync preview, details, offline, settings, dates, suggestions ----------------
+
+
+def test_exclusion_detail_names_the_exclusion() -> None:
+    from conftest import remote
+
+    from studip_router.config import DEFAULT_EXCLUDE
+    from studip_router.planner import exclusion_detail
+
+    video = remote("VL1.mp4", mime="video/mp4", size=350 * 1024**2)
+    assert exclusion_detail(video, DEFAULT_EXCLUDE) == "type video/mp4 (video/*)"
+    big = remote("scan.pdf", size=300 * 1024**2)
+    assert exclusion_detail(big, DEFAULT_EXCLUDE) == "300 MB > limit 200 MB"
+    assert exclusion_detail(remote("a.pdf"), DEFAULT_EXCLUDE) == ""
+
+
+def test_programs_are_marked_in_the_why_column() -> None:
+    from studip_router.tui.common import is_program
+
+    assert is_program("setup.EXE") and is_program("run.sh") and not is_program("a.pdf")
+
+
+@respx.mock
+async def test_preview_with_one_course_drops_the_course_column(
+    course_dir: Path,  # noqa: F811
+) -> None:
+    from textual.widgets import DataTable
+
+    from studip_router.tui.views import SyncView
+    from studip_router.tui.widgets import DetailScreen
+
+    install(respx.mock)
+    app = StudipRouterApp()
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.press("p")
+        await wait_for(pilot, lambda: isinstance(app.screen, SyncView) and app.screen.plan)
+        view = app.screen
+        table = view.query_one(DataTable)
+        labels = [str(c.label) for c in table.columns.values()]
+        assert "Course" not in labels and "→ Saved as" in labels
+        # Orga.pdf has no category: the details say why it lands in the default folder
+        rows = [a.file.name if a.file else "" for a in view.row_actions]
+        table.move_cursor(row=rows.index("Orga.pdf"))
+        await pilot.press("d")
+        assert isinstance(app.screen, DetailScreen)
+        text = app.screen.body if hasattr(app.screen, "body") else ""
+        text = text or str(app.screen.query("Static").first().render())
+        assert "Course: Quantum Cooking" in text and "default folder" in text
+        assert COURSE not in text  # the name, not the ID
+
+
+@respx.mock
+async def test_up_to_date_preview_hides_the_empty_table_and_row_keys(
+    course_dir: Path,  # noqa: F811
+) -> None:
+    from textual.widgets import DataTable
+
+    from studip_router.tui.views import SyncView
+
+    install(respx.mock)
+    app = StudipRouterApp()
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.press("s")
+        await wait_for(pilot, lambda: isinstance(app.screen, ConfirmScreen))
+        await pilot.press("y")
+        view = app.screen
+        await wait_for(pilot, lambda: isinstance(view, SyncView) and view.used and not view.running)
+        view.action_refresh()
+        await wait_for(pilot, lambda: not view.used and view.plan is not None)
+        assert not view.query_one(DataTable).display
+        assert view.check_action("details", ()) is False
+        assert view.check_action("ignore", ()) is False
+
+
+def test_unreachable_server_gets_plain_words() -> None:
+    from studip_router.api import ApiError, Unreachable
+    from studip_router.tui.common import error_text
+
+    assert "not reachable" in error_text(Unreachable("network error for x: boom"))
+    assert "VPN" in error_text(Unreachable("x"))
+    assert "HTTP 500" in error_text(ApiError("HTTP 500 for x"))
+
+
+def test_status_client_fails_fast_when_offline() -> None:
+    import httpx
+
+    from studip_router.api import StudipClient, Unreachable
+
+    slept: list[float] = []
+    transport = httpx.MockTransport(lambda r: (_ for _ in ()).throw(httpx.ConnectError("off")))
+    client = StudipClient(BASE, "u", "p", max_retries=0, transport=transport, sleep=slept.append)
+    with pytest.raises(Unreachable):
+        client.me()
+    assert slept == []  # no waiting at all
+
+
+async def test_notifications_are_greyed_without_auto_sync(
+    course_dir: Path,  # noqa: F811
+    monkeypatch,
+) -> None:
+    from studip_router.tui.settings import SettingRow, SettingsScreen
+
+    monkeypatch.setattr("studip_router.tui.settings._auto_sync_minutes", lambda: 0)
+    app = StudipRouterApp()
+    async with app.run_test(size=(120, 50)) as pilot:
+        await pilot.press("comma")
+        await wait_for(pilot, lambda: isinstance(app.screen, SettingsScreen))
+        rows = {r.setting.label: r for r in app.screen.query(SettingRow)}
+        assert rows["notifications"].inactive
+        assert "only with auto-sync" in str(rows["notifications"].render())
+
+
+def test_far_dates_show_the_year() -> None:
+    from studip_router.models import CourseDate
+
+    now = datetime(2026, 11, 28, 12, 0).astimezone()
+    fields = CourseDate.__dataclass_fields__
+    base = {k: "" for k in fields if k not in ("start", "end", "cancelled")}
+
+    def date_at(days: int) -> CourseDate:
+        start = now + timedelta(days=days)
+        return CourseDate(**base, start=start, end=start, cancelled=False)  # type: ignore[arg-type]
+
+    assert date_at(30).when(now).count(".") == 2  # "Mon 28.12. 12:00"
+    assert str((now + timedelta(days=400)).year) in date_at(400).when(now)
+
+
+def test_suggestions_that_change_nothing_are_left_out(tmp_path: Path) -> None:
+    from conftest import remote
+
+    from studip_router.suggest import suggest_rules
+
+    course = tmp_path / "course"
+    for sub in ("Folien", "Übungen", "Sonstiges"):
+        (course / sub).mkdir(parents=True)
+    files = [remote("a.pdf", folder="Folien"), remote("b.pdf", folder="Übungsblätter")]
+    assert len(suggest_rules(files, course, by_name=False)) == 2
+    assert suggest_rules(files, course, by_name=False, auto=True) == []
+
+
+@respx.mock
+async def test_home_drops_the_card_on_short_terminals(course_dir: Path) -> None:  # noqa: F811
+    from studip_router.tui import HomeScreen
+
+    install(respx.mock)
+    app = StudipRouterApp()
+    async with app.run_test(size=(70, 20)) as pilot:
+        await wait_for(pilot, lambda: isinstance(app.screen, HomeScreen))
+        await pilot.pause(0.1)
+        assert not app.screen.query_one("#next").display
+        assert app.screen.query_one("#actions").display
+
+
+# -- setup flow -----------------------------------------------------------------------------
+
+
+@respx.mock
+async def test_setup_picks_a_university_and_offers_the_defaults(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from textual.widgets import Input, OptionList, Switch
+
+    from studip_router.tui import HomeScreen
+    from studip_router.tui.setup import SetupScreen
+
+    install(respx.mock)
+    home = tmp_path / "home"
+    (home / "Documents").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr("studip_router.auth.set_password", lambda *a: None)
+    installed: list[int] = []
+    monkeypatch.setattr("studip_router.schedule.install", lambda m, p=None: installed.append(m))
+    monkeypatch.setattr(
+        "studip_router.instances.INSTANCES", (("Uni Example", BASE, "Beispielstadt"),)
+    )
+    app = StudipRouterApp()
+    async with app.run_test(size=(120, 50)) as pilot:
+        screen = app.screen
+        assert isinstance(screen, SetupScreen)
+        url = screen.query_one("#url", Input)
+        url.value = "beispiel"
+        await pilot.pause()
+        assert screen.query_one("#unis", OptionList).display
+        url.focus()
+        await pilot.press("enter")  # the first match
+        assert url.value == BASE
+        screen.query_one("#username", Input).value = "jdoe"
+        screen.query_one("#password", Input).value = "pw"
+        await pilot.click("#connect")
+        await wait_for(pilot, lambda: screen.query_one("#step2").display)
+        await pilot.click("#next")
+        await wait_for(pilot, lambda: screen.query_one("#step3").display)
+        await pilot.click("#next3")
+        await wait_for(pilot, lambda: screen.query_one("#step4").display)
+        assert screen.query_one("#auto-sync", Switch).value is False  # offered, not on
+        assert screen.query_one("#notify", Switch).value is True
+        screen.query_one("#skip-large", Switch).value = False
+        await pilot.click("#save")
+        await wait_for(pilot, lambda: isinstance(app.screen, ConfirmScreen))
+        await pilot.press("y")
+        await wait_for(pilot, lambda: isinstance(app.screen, HomeScreen))
+    from test_tui import config
+
+    cfg = config()
+    assert cfg.exclude.mime == () and not cfg.exclude.max_size_mb  # videos too
+    assert installed == []  # auto-sync stayed off
