@@ -9,7 +9,9 @@ from rich.text import Text
 from textual import on, work
 from textual.app import ComposeResult
 from textual.binding import Binding
+from textual.containers import Horizontal
 from textual.widgets import (
+    Button,
     DataTable,
     Footer,
     Static,
@@ -17,7 +19,8 @@ from textual.widgets import (
 
 from .. import semester
 from ..api import ApiError
-from ..config import ConfigError, CourseConfig, unsafe_folder
+from ..auth import AuthError
+from ..config import Config, ConfigError, CourseConfig, unsafe_folder
 from ..config_edit import remove_course, set_course
 from ..report import esc
 from ..sync import (
@@ -30,10 +33,11 @@ from ..wizard import (
     course_folder_name,
     create_course_folder,
     display_path,
+    home_path,
     local_course_folders,
     propose_target,
 )
-from .common import EXCLUDE, NEW_FOLDER, View, clip, error_text, plural
+from .common import EXCLUDE, NEW_FOLDER, View, backup_name, clip, open_path, plural
 from .widgets import (
     ChoiceScreen,
     ConfirmScreen,
@@ -44,13 +48,15 @@ from .widgets import (
 
 class CoursesView(View):
     TITLE = "Courses"
-    HINT = "Space on/off · Enter folder · a all semesters · x remove a course gone from Stud.IP"
+    HINT = "Enter folder · Space on/off · f open folder · a all semesters · x remove gone"
     BINDINGS: ClassVar = [
         *View.BINDINGS,
         Binding("space", "toggle_course", "On/off"),
         Binding("enter", "choose_folder", "Folder"),
+        Binding("f", "open_folder", "Open folder", show=False),
         Binding("a", "toggle_all_semesters", "All semesters"),
         Binding("x", "remove_course", "Remove"),
+        Binding("ctrl+r", "refresh", "Refresh", show=False),
     ]
 
     def __init__(self) -> None:
@@ -59,40 +65,92 @@ class CoursesView(View):
         self.missing: list[CourseConfig] = []  # in the config, no longer on Stud.IP
         self.all_semesters = False
         self.label = ""
+        self._loaded_cfg: Config | None = None
 
     def compose(self) -> ComposeResult:
         yield from self.compose_header()
         yield Static("Loading…", id="status", classes="status")
+        with Horizontal(classes="action-bar"):
+            yield Button("Choose folder (Enter)", variant="primary", id="btn-folder")
+            yield Button("On / off (Space)", id="btn-toggle")
+            yield Button("Open folder (f)", id="btn-open")
+            yield Button("All semesters (a)", id="btn-all")
+            yield Button("Refresh", id="btn-refresh")
         yield DataTable(id="courses", cursor_type="row", zebra_stripes=True)
         yield Footer()
 
     def on_mount(self) -> None:
         self.query_one(DataTable).add_columns("Sync", "Course", "Semester", "→ Folder")
+        self.query_one(DataTable).focus()
         self.load()
+
+    def on_screen_resume(self) -> None:
+        if self._loaded_cfg is not None and self.app.cfg is not self._loaded_cfg:  # type: ignore[attr-defined]
+            self.action_refresh()
+
+    @on(Button.Pressed, "#btn-folder")
+    def _btn_folder(self) -> None:
+        self.action_choose_folder()
+
+    @on(Button.Pressed, "#btn-toggle")
+    def _btn_toggle(self) -> None:
+        self.action_toggle_course()
+
+    @on(Button.Pressed, "#btn-open")
+    def _btn_open(self) -> None:
+        self.action_open_folder()
+
+    @on(Button.Pressed, "#btn-all")
+    def _btn_all(self) -> None:
+        self.action_toggle_all_semesters()
+
+    @on(Button.Pressed, "#btn-refresh")
+    def _btn_refresh(self) -> None:
+        self.action_refresh()
+
+    def after_login(self) -> None:
+        self.action_refresh()
+
+    def action_refresh(self) -> None:
+        self.status("Loading…")
+        self.load()
+
+    def action_open_folder(self) -> None:
+        target = self.cfg.root
+        entry = self._selected()
+        if entry is not None and entry.config is not None and entry.config.target:
+            cdir = self.cfg.course_dir(entry.config)
+            if cdir.exists():
+                target = cdir
+        if problem := open_path(target):
+            self.notify(esc(problem), severity="error")
 
     @work(thread=True, exclusive=True)
     def load(self) -> None:
         self.busy(text="Asking Stud.IP for your courses…")
+        cfg = self.cfg
         try:
             with self.client() as client:
                 sem = resolve_semester(client, "all" if self.all_semesters else "current")
-                entries, missing = list_courses(client, self.cfg, sem)
-        except ApiError as exc:
-            self.idle()
-            self.check_login(exc)
-            self.app.call_from_thread(self.status, error_text(exc))
+                entries, missing = list_courses(client, cfg, sem)
+        except (ApiError, AuthError) as exc:
+            self.handle_worker_error(exc)
             return
+        finally:
+            self.idle()
         label = sem.title if sem else "all semesters"
-        self.idle()
-        self.app.call_from_thread(self.fill, entries, label, missing)
+        self._call(self.fill, entries, label, missing, cfg)
 
     def fill(
         self,
         entries: list[CourseEntry],
         label: str = "",
         missing: list[CourseConfig] | None = None,
+        cfg: Config | None = None,
     ) -> None:
         self.entries = entries
+        if cfg is not None:
+            self._loaded_cfg = cfg
         if missing is not None:
             self.missing = missing
         self.label = label = label or self.label
@@ -130,6 +188,9 @@ class CoursesView(View):
         rows = len(entries) + len(self.missing)
         if rows:
             table.move_cursor(row=min(cursor, rows - 1))
+        self.query_one("#btn-all", Button).label = (
+            "Current semester (a)" if self.all_semesters else "All semesters (a)"
+        )
         on = sum(1 for e in entries if e.status is CourseStatus.ACTIVE)
         new = sum(1 for e in entries if e.status is CourseStatus.UNCONFIGURED)
         note = f"{plural(on, 'course')} synced [dim]of {len(entries)} · {esc(label)}[/dim]"
@@ -166,16 +227,17 @@ class CoursesView(View):
             except (ConfigError, OSError, KeyError) as exc:
                 self.notify(f"Not removed: {esc(exc)}", severity="error")
                 return
+            self._loaded_cfg = self.app.cfg  # type: ignore[attr-defined]
             self.missing = [c for c in self.missing if c.id != gone.id]
             self.fill(self.entries)
-            self.app.refresh_home()  # type: ignore[attr-defined]
+            self.app.refresh_home(remote_changed=True)  # type: ignore[attr-defined]
             self.notify(f"Removed {esc(label)} from the config.")
 
         self.app.push_screen(
             ConfirmScreen(
                 f"Remove “{esc(label)}”{rules} from the config?",
-                "Files already synced stay where they are. A backup of the config is kept"
-                " as config.toml.bak.",
+                f"Files already synced stay where they are. A backup of the config is kept"
+                f" as {esc(backup_name(self.cfg))}.",
             ),
             confirmed,
         )
@@ -192,10 +254,11 @@ class CoursesView(View):
         except (ConfigError, OSError) as exc:
             self.notify(f"Not saved: {esc(exc)}", severity="error")
             return False
+        self._loaded_cfg = self.app.cfg  # type: ignore[attr-defined]
         for e in self.entries:
             e.config = self.app.cfg.courses.get(e.course.id)  # type: ignore[attr-defined]
         self.fill(self.entries)
-        self.app.refresh_home()  # type: ignore[attr-defined]
+        self.app.refresh_home(remote_changed=True)  # type: ignore[attr-defined]
         return True
 
     def action_toggle_course(self) -> None:
@@ -293,11 +356,12 @@ class SemesterView(View):
     """Semester change: a folder for the new semester, new courses, archive old ones."""
 
     TITLE = "New semester"
-    HINT = "Space changes the selected line · Enter applies everything"
+    HINT = "Enter/Space changes the selected line · s applies everything"
     BINDINGS: ClassVar = [
         *View.BINDINGS,
-        Binding("space", "change_line", "Change"),
-        Binding("enter", "apply", "Apply"),
+        Binding("s", "apply", "Apply"),
+        Binding("space,enter", "change_line", "Change"),
+        Binding("ctrl+r", "refresh", "Refresh", show=False),
     ]
 
     def __init__(self) -> None:
@@ -311,11 +375,34 @@ class SemesterView(View):
     def compose(self) -> ComposeResult:
         yield from self.compose_header()
         yield Static("Loading…", id="status", classes="status")
+        with Horizontal(classes="action-bar"):
+            yield Button("Apply changes (s)", variant="primary", id="btn-apply")
+            yield Button("Change row (Enter)", id="btn-change")
+            yield Button("Refresh", id="btn-refresh")
         yield DataTable(id="semester", cursor_type="row", zebra_stripes=True)
         yield Footer()
 
     def on_mount(self) -> None:
         self.query_one(DataTable).add_columns(" ", "Course", "What happens")
+        self.query_one(DataTable).focus()
+        self.load()
+
+    @on(Button.Pressed, "#btn-apply")
+    def _btn_apply(self) -> None:
+        self.action_apply()
+
+    @on(Button.Pressed, "#btn-change")
+    def _btn_change(self) -> None:
+        self.action_change_line()
+
+    @on(Button.Pressed, "#btn-refresh")
+    def _btn_refresh(self) -> None:
+        self.action_refresh()
+
+    def action_refresh(self) -> None:
+        self.done = False
+        self.query_one(DataTable).display = True
+        self.status("Loading…")
         self.load()
 
     @work(thread=True, exclusive=True)
@@ -324,25 +411,28 @@ class SemesterView(View):
         try:
             with self.client() as client:
                 change = semester.detect(client, self.cfg)
-        except ApiError as exc:
-            self.idle()
-            self.check_login(exc)
-            self.app.call_from_thread(self.status, error_text(exc))
+        except (ApiError, AuthError) as exc:
+            self.handle_worker_error(exc)
             return
-        self.idle()
-        self.app.call_from_thread(self.show, change)
+        finally:
+            self.idle()
+        self._call(self.show, change)
 
     def after_login(self) -> None:
-        self.load()
+        self.action_refresh()
 
     def show(self, change: semester.SemesterChange | None) -> None:
         self.change = change
         if change is None:
+            self.query_one("#btn-apply", Button).disabled = True
+            self.query_one("#btn-change", Button).disabled = True
             self.status(
                 "[green]✓ No semester change to make.[/green] [dim]No set-up course has ended"
                 " and no new semester has started. New courses mid-semester: Courses (c).[/dim]"
             )
             return
+        self.query_one("#btn-apply", Button).disabled = False
+        self.query_one("#btn-change", Button).disabled = False
         self.proposal = change.proposed_root
         self.choices = semester.default_choices(change)
         self.render_rows()
@@ -413,7 +503,7 @@ class SemesterView(View):
             if running
             else ""
         )
-        self.status(" · ".join(lines) + "  → [b]Enter[/b] applies" + note)
+        self.status(" · ".join(lines) + "  → [b]s[/b] applies · [b]Enter[/b] changes row" + note)
 
     def _selected(self) -> tuple[str, str] | None:
         row = self.query_one(DataTable).cursor_row
@@ -491,7 +581,7 @@ class SemesterView(View):
                 self.app.push_screen(
                     TextScreen(
                         "Folder for the new semester",
-                        display_path(start or self.change.root, home),  # type: ignore[union-attr]
+                        home_path(start or self.change.root, home),  # type: ignore[union-attr]
                         "Old courses keep their folders.",
                     ),
                     typed,
@@ -501,7 +591,7 @@ class SemesterView(View):
 
     @on(DataTable.RowSelected)
     def _row_selected(self) -> None:
-        self.action_apply()
+        self.action_change_line()
 
     def action_apply(self) -> None:
         change, choices = self.change, self.choices
@@ -528,8 +618,13 @@ class SemesterView(View):
                 return
             self.app.cfg = applied.config  # type: ignore[attr-defined]
             self.done = True
+            self.query_one("#btn-apply", Button).disabled = True
+            self.query_one("#btn-change", Button).disabled = True
             self.app.refresh_home(remote_changed=True)  # type: ignore[attr-defined]
-            lines = ["[green]✓ Done.[/green] [dim]A backup of the config: config.toml.bak[/dim]"]
+            lines = [
+                f"[green]✓ Done.[/green] "
+                f"[dim]A backup of the config: {esc(backup_name(self.cfg))}[/dim]"
+            ]
             lines += [
                 f"[green]+[/green] {esc(display_path(p, Path.home()))}" for p in applied.created
             ]

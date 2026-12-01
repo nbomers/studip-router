@@ -10,19 +10,22 @@ import os
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, ClassVar
 
+from rich.cells import cell_len
 from rich.text import Text
-from textual import events
+from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Vertical, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.screen import Screen
 from textual.widget import Widget
-from textual.widgets import Footer, Static
+from textual.widgets import Button, Footer, Static
 
 from .. import auth, paths, schedule
+from ..api import normalize_base_url
 from ..config import Config, ConfigError
 from ..config_edit import get_value, open_in_editor, set_value
 from ..report import esc
@@ -78,13 +81,21 @@ class Setting:
 
 
 def _home(path: Any) -> str:
-    text = str(path)
-    home = os.path.expanduser("~")
-    return "~" + text[len(home) :] if text.startswith(home) else text
+    p = Path(path)
+    home = Path.home()
+    if p == home:
+        return "~"
+    if p.is_relative_to(home):
+        return "~/" + p.relative_to(home).as_posix()
+    return str(p)
 
 
 def _list(text: str) -> list[str]:
     return [p.strip() for p in text.split(",") if p.strip()]
+
+
+def _float_mb(text: str) -> float:
+    return float(text.strip().replace(",", "."))
 
 
 ON_OFF = [(True, "on"), (False, "off")]
@@ -179,7 +190,7 @@ SECTIONS: list[tuple[str, list[Setting]]] = [
             ),
             Setting(
                 "auto-sync",
-                "background sync with notifications (launchd/systemd)",
+                "run sync automatically in the background with desktop notifications",
                 AUTO_SYNC,
                 lambda c: _auto_sync_minutes(),
                 special="schedule",
@@ -206,7 +217,7 @@ SECTIONS: list[tuple[str, list[Setting]]] = [
             ),
             Setting(
                 "size limit",
-                "skip larger files (sync --include-large overrides)",
+                "skip larger files · Enter to type any MB value (0 = no limit)",
                 [
                     (0, "none"),
                     (50, "50 MB"),
@@ -217,7 +228,7 @@ SECTIONS: list[tuple[str, list[Setting]]] = [
                 ],
                 lambda c: c.exclude.max_size_mb or 0,
                 ("sync", "exclude", "max_size_mb"),
-                edit_parse=float,
+                edit_parse=_float_mb,
             ),
             Setting(
                 "courseware",
@@ -288,10 +299,31 @@ SECTIONS: list[tuple[str, list[Setting]]] = [
             ),
             Setting(
                 "update check",
-                "once a week ask pypi.org for a newer version (the only other host)",
+                "once a week check online for a newer version of studip-router",
                 ON_OFF,
                 lambda c: c.update_check,
                 ("ui", "update_check"),
+            ),
+        ],
+    ),
+    (
+        "account",
+        [
+            Setting(
+                "Stud.IP address",
+                "web address of your university's Stud.IP · Enter to change",
+                [],
+                lambda c: c.base_url,
+                ("server", "base_url"),
+                parse=normalize_base_url,
+            ),
+            Setting(
+                "username",
+                "your Stud.IP login name · Enter to change",
+                [],
+                lambda c: c.username,
+                ("server", "username"),
+                parse=lambda s: s.strip(),
             ),
         ],
     ),
@@ -311,12 +343,12 @@ class SettingRow(Widget, can_focus=True):
 
     DEFAULT_CSS = """
     SettingRow { height: 1; padding: 0 2; }
-    SettingRow:focus { height: 2; background: $accent 25%; }
+    SettingRow:focus { height: auto; min-height: 2; background: $accent 25%; }
     """
     BINDINGS: ClassVar = [
         Binding("left,h", "move(-1)", "←", show=False),
         Binding("right,l", "move(1)", "→", show=False),
-        Binding("enter", "edit_or_move", "Change", show=False),
+        Binding("enter,space", "edit_or_move", "Change", show=False),
     ]
 
     class Changed(Message):
@@ -348,28 +380,37 @@ class SettingRow(Widget, can_focus=True):
         text.append(f"{self.setting.label:<18}", style="bold" if focused else "")
         self._spans = []
         if self.setting.parse is not None:  # free text
+            start = cell_len(text.plain)
             text.append(f" {self.value} ", style=f"bold black on {accent}" if focused else "bold")
-            self._spans = [(len(text) - len(str(self.value)) - 2, len(text), "<edit>")]
+            self._spans = [(start, cell_len(text.plain), "<edit>")]
             self._help(text, focused)
             return text
-        full = sum(len(label) + 3 for _, label in self.setting.options)
+        full = sum(cell_len(label) + 3 for _, label in self.setting.options)
         if full > max(self.size.width - 24, 20):  # too wide: show "◂ value ▸" instead
             index = self._index()
             label = self.setting.options[index][1] if index >= 0 else str(self.value)
-            prev_start = len(text)
+            prev_start = cell_len(text.plain)
             text.append(" ◂ ", style="bold" if focused else "dim")
-            text.append(f" {label} ", style=f"bold black on {accent}")
-            next_start = len(text)
+            prev_end = cell_len(text.plain)
+            val_style = "bold dim reverse" if self.inactive else f"bold black on {accent}"
+            text.append(f" {label} ", style=val_style)
+            next_start = cell_len(text.plain)
             text.append(" ▸ ", style="bold" if focused else "dim")
-            text.append(f" {index + 1}/{len(self.setting.options)}", style="dim")
+            next_end = cell_len(text.plain)
+            if index >= 0:
+                text.append(f" {index + 1}/{len(self.setting.options)}", style="dim")
+            else:
+                text.append(" (custom)", style="italic dim")
+            if self.inactive:
+                text.append(f" {self.inactive}", style="italic dim")
             self._spans = [
-                (prev_start, prev_start + 3, "<prev>"),
-                (next_start, next_start + 3, "<next>"),
+                (prev_start, prev_end, "<prev>"),
+                (next_start, next_end, "<next>"),
             ]
             self._help(text, focused)
             return text
         for value, label in self.setting.options:
-            start = len(text)
+            start = cell_len(text.plain)
             selected = value == self.value
             if selected and self.inactive:  # kept, but greyed: it does nothing now
                 text.append(f" {label} ", style="bold dim reverse")
@@ -377,7 +418,7 @@ class SettingRow(Widget, can_focus=True):
                 text.append(f" {label} ", style=f"bold black on {accent}")
             else:
                 text.append(f" {label} ", style="dim" if not focused else "")
-            self._spans.append((start, len(text), value))
+            self._spans.append((start, cell_len(text.plain), value))
             text.append(" ")
         if self._index() == -1:
             text.append(f" (custom: {self.value})", style="italic dim")
@@ -392,15 +433,16 @@ class SettingRow(Widget, can_focus=True):
             text.append(f"\n    {self.setting.help}", style="dim italic")
 
     def action_edit_or_move(self) -> None:
-        if self.setting.edit_parse is not None:
+        if self.setting.parse is not None:
+            self.post_message(self.Changed(self, "<edit>"))
+        elif self.setting.edit_parse is not None:
             self.post_message(self.Changed(self, "<custom>"))
         else:
             self.action_move(1)
 
     def action_move(self, step: int) -> None:
         if self.setting.parse is not None:
-            self.post_message(self.Changed(self, "<edit>"))
-            return
+            return  # free-text rows open only on Enter, Space, or click
         options = self.setting.options
         index = self._index()
         new = options[(index + step) % len(options)][0] if index >= 0 else options[0][0]
@@ -409,11 +451,12 @@ class SettingRow(Widget, can_focus=True):
     def on_click(self, event: events.Click) -> None:
         if event.y != 0:
             return
+        x = event.x - self.content_offset.x
         for start, end, value in self._spans:
-            if not start <= event.x < end:
+            if not start <= x < end:
                 continue
             if value == "<edit>":
-                self.action_move(1)
+                self.post_message(self.Changed(self, "<edit>"))
             elif value == "<prev>":
                 self.action_move(-1)
             elif value == "<next>":
@@ -508,9 +551,14 @@ class SettingsScreen(Screen):
     def compose(self) -> ComposeResult:
         cfg: Config = self.app.cfg  # type: ignore[attr-defined]
         yield Static(
-            " [b]Settings[/b]  [dim]←/→ change · ↑/↓ move · saved at once · u undo[/dim]",
+            " [b]Settings[/b]  [dim]←/→ or click to change · ↑/↓ move · saved at once[/dim]",
             classes="view-title",
         )
+        with Horizontal(classes="action-bar"):
+            yield Button("Log in (L)", id="btn-login")
+            yield Button("Log out (O)", id="btn-logout")
+            yield Button("Undo (u)", id="btn-undo")
+            yield Button("Edit file (e)", id="btn-edit")
         everything = {s.label: s for _, settings in SECTIONS for s in settings}
         advanced = sum(1 for label in everything if label not in ESSENTIALS)
         with _SettingsList(id="settings"):
@@ -538,6 +586,22 @@ class SettingsScreen(Screen):
         self.query(SettingRow).first().focus(scroll_visible=False)
         self.query_one("#settings").scroll_home(animate=False)
 
+    @on(Button.Pressed, "#btn-login")
+    def _btn_login(self) -> None:
+        self.action_login()
+
+    @on(Button.Pressed, "#btn-logout")
+    def _btn_logout(self) -> None:
+        self.action_logout()
+
+    @on(Button.Pressed, "#btn-undo")
+    def _btn_undo(self) -> None:
+        self.action_undo()
+
+    @on(Button.Pressed, "#btn-edit")
+    def _btn_edit(self) -> None:
+        self.action_edit()
+
     def on_advanced_toggle_toggled(self, _message: AdvancedToggle.Toggled) -> None:
         toggle = self.query_one(AdvancedToggle)
         toggle.open = not toggle.open
@@ -555,13 +619,18 @@ class SettingsScreen(Screen):
             rows["notifications"].refresh()
 
     def refresh_account(self) -> None:
-        cfg: Config = self.app.cfg  # type: ignore[attr-defined]
-        stored = auth.has_password(cfg.base_url, cfg.username)
-        state = "[green]● password stored[/green]" if stored else "[yellow]○ not logged in[/yellow]"
+        cfg: Config | None = self.app.cfg  # type: ignore[attr-defined]
+        if cfg is None:
+            return
+        if os.environ.get("STUDIP_ROUTER_PASSWORD"):
+            state = "[green]● password from environment[/green]"
+        elif auth.has_password(cfg.base_url, cfg.username):
+            state = "[green]● password stored[/green]"
+        else:
+            state = "[yellow]○ not logged in[/yellow]"
         self.query_one("#account", Static).update(
             f"  [b]account[/b]   {esc(cfg.username)} @ {esc(cfg.base_url.split('//')[-1])}"
             f"   {state}"
-            "   [dim]L log in · O log out[/dim]"
         )
 
     def action_change(self, step: int) -> None:
@@ -608,7 +677,10 @@ class SettingsScreen(Screen):
             return
         self._undo.append((row, previous, written))
         self.app.cfg = new_cfg  # type: ignore[attr-defined]
+        self.app.invalidate_status(remote=setting.keys[:1] == ("server",))  # type: ignore[attr-defined]
         row.set_value(setting.current(new_cfg))
+        if setting.keys[:1] == ("server",):
+            self.refresh_account()
         self.notify(f"Saved {setting.label} · u undoes this change", timeout=2)
         if setting.special == "theme":
             self.app.theme = value
@@ -637,7 +709,10 @@ class SettingsScreen(Screen):
         if not self._undo:
             self.notify("No setting changes to undo in this screen.")
             return
-        cfg = self.app.cfg  # type: ignore[attr-defined]
+        cfg: Config | None = self.app.cfg  # type: ignore[attr-defined]
+        if cfg is None:
+            self.notify("The config file has a problem; fix it first (e).", severity="error")
+            return
         row, previous, written = self._undo[-1]
         try:
             if get_value(cfg.path, row.setting.keys) != written:
@@ -648,7 +723,10 @@ class SettingsScreen(Screen):
             return
         self._undo.pop()
         self.app.cfg = updated  # type: ignore[attr-defined]
+        self.app.invalidate_status(remote=row.setting.keys[:1] == ("server",))  # type: ignore[attr-defined]
         row.set_value(row.setting.current(updated))
+        if row.setting.keys[:1] == ("server",):
+            self.refresh_account()
         if row.setting.special == "theme":
             self.app.theme = updated.ui_theme
         self.notify(f"Restored {row.setting.label}")
@@ -667,6 +745,7 @@ class SettingsScreen(Screen):
                 return
             row.set_value(minutes)
             self.refresh_inactive()
+            self.app.invalidate_status()  # type: ignore[attr-defined]
             self.notify("Auto-sync " + (f"every {esc(minutes)} min" if minutes else "turned off"))
 
         question = (
@@ -678,12 +757,16 @@ class SettingsScreen(Screen):
         self.app.push_screen(ConfirmScreen(question, detail), apply)
 
     def action_edit(self) -> None:
-        cfg: Config = self.app.cfg  # type: ignore[attr-defined]
+        cfg: Config | None = self.app.cfg  # type: ignore[attr-defined]
+        if cfg is None:
+            self.app.go_home()  # type: ignore[attr-defined]
+            return
         with self.app.suspend():
             problem = open_in_editor(cfg.path)
         if problem:
             self.notify(esc(problem), severity="error")
         self.app.reload_config()  # type: ignore[attr-defined]
+        self.app.invalidate_status(remote=True)  # type: ignore[attr-defined]
         if self.app.cfg is None:  # type: ignore[attr-defined]
             self.notify(
                 f"Config now invalid: {esc(self.app.config_error)}",  # type: ignore[attr-defined]
@@ -695,14 +778,19 @@ class SettingsScreen(Screen):
             # opens the file again with e.
             self.app.go_home()  # type: ignore[attr-defined]
             return
+        self._undo.clear()
         for row in self.query(SettingRow):
             row.set_value(row.setting.current(self.app.cfg))  # type: ignore[attr-defined]
+        self.refresh_account()
+        self.refresh_inactive()
 
     def action_login(self) -> None:
         self.app.ask_password(self.refresh_account)  # type: ignore[attr-defined]
 
     def action_logout(self) -> None:
-        cfg: Config = self.app.cfg  # type: ignore[attr-defined]
+        cfg: Config | None = self.app.cfg  # type: ignore[attr-defined]
+        if cfg is None:
+            return
 
         def logout(ok: bool | None) -> None:
             if ok:
@@ -710,6 +798,13 @@ class SettingsScreen(Screen):
                     auth.delete_password(cfg.base_url, cfg.username)
                 except auth.AuthError as exc:
                     self.notify(str(exc), severity="error")
+                self.app.invalidate_status(remote=True)  # type: ignore[attr-defined]
                 self.refresh_account()
+                if os.environ.get("STUDIP_ROUTER_PASSWORD"):
+                    self.notify(
+                        "Stored password removed, but STUDIP_ROUTER_PASSWORD is still set "
+                        "in this terminal.",
+                        severity="warning",
+                    )
 
         self.app.push_screen(ConfirmScreen("Remove the stored password?"), logout)

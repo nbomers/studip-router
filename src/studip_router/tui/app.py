@@ -27,8 +27,9 @@ from ..news import fetch_news, unread
 from ..reorganize import pending_moves
 from ..report import esc
 from ..semester import detect as detect_semester_change
-from ..state import State
+from ..state import State, StateError
 from ..sync import CourseStatus, list_courses, resolve_semester
+from .common import open_path
 from .settings import THEMES, SettingsScreen
 from .setup import SetupScreen
 from .views import (
@@ -102,7 +103,7 @@ def _ago(iso: str | None) -> str:
     return then.astimezone().strftime("%d.%m.%Y")
 
 
-def _to_ui(app: App, callback: Callable[..., object], *args: object) -> None:
+def _to_ui(app: App, callback: Callable[..., object], *args: object, **kwargs: object) -> None:
     """Run ``callback`` on the UI thread from a plain thread, unless the app has quit.
 
     ``call_from_thread`` on a closed app creates a coroutine that is never awaited
@@ -112,7 +113,7 @@ def _to_ui(app: App, callback: Callable[..., object], *args: object) -> None:
     if not app.is_running or loop is None or loop.is_closed():
         return
     with contextlib.suppress(RuntimeError):  # closed between the check and the call
-        app.call_from_thread(callback, *args)
+        app.call_from_thread(callback, *args, **kwargs)
 
 
 class HomeScreen(Screen):
@@ -123,6 +124,7 @@ class HomeScreen(Screen):
             Binding(key, f"run('{key}')", title, show=key == "comma")
             for key, title, _, _ in ACTIONS
         ],
+        Binding("f", "open_folder", "Open folder"),
         Binding("plus", "toggle_more", "More"),
         Binding("j", "move(1)", show=False),
         Binding("k", "move(-1)", show=False),
@@ -130,7 +132,11 @@ class HomeScreen(Screen):
         Binding("e", "edit_config", "Edit config", show=False),
         Binding("q", "app.quit", "Quit"),
     ]
-    more = False  # "More" expanded; kept while the app runs
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.more = False
+        self._next: tuple[str, str] = ("", "")
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="top"):
@@ -168,7 +174,7 @@ class HomeScreen(Screen):
             actions.add_option(Option(text, id=f"next:{next_key}"))
             actions.add_option(None)
         actions.add_options([self._option(*a[:3]) for a in ACTIONS if a[0] in PRIMARY])
-        if HomeScreen.more:
+        if self.more:
             actions.add_option(None)
             actions.add_options(
                 [self._option(*a[:3], dim=True) for a in ACTIONS if a[0] not in PRIMARY]
@@ -195,7 +201,7 @@ class HomeScreen(Screen):
     def on_screen_resume(self) -> None:
         self.refresh_status()
 
-    COMPACT_HEIGHT = 26  # below: the card goes, the actions (which repeat it) stay
+    COMPACT_HEIGHT = 21  # below: the card goes, the actions (which repeat it) stay; 80x24 keeps it
 
     def on_resize(self) -> None:
         compact = self.size.height < self.COMPACT_HEIGHT
@@ -221,13 +227,17 @@ class HomeScreen(Screen):
             f"{esc(cfg.username)} @ {esc(cfg.base_url.split('//')[-1])}{profile}"
             f"  [dim]v{__version__}[/dim]"
         )
-        with State(paths.state_db()) as state:
-            last = state.last_run()
-            tracked, default_routed = state.file_counts()
-            to_move = getattr(self, "_move_count", 0)
-            # Not the last run's count: a file synced, ignored or gone since then is
-            # no reason to "try again" (that would loop: nothing left to retry).
-            failed = state.pending_failures()
+        state_error = ""
+        last = None
+        tracked = default_routed = failed = 0
+        try:
+            with State(paths.state_db()) as state:
+                last = state.last_run()
+                tracked, default_routed = state.file_counts()
+                failed = state.pending_failures()
+        except StateError as exc:
+            state_error = str(exc)
+        to_move = getattr(self, "_move_count", 0)
         last_summary: dict = {}
         if last and last["summary"]:
             with contextlib.suppress(ValueError):
@@ -248,11 +258,13 @@ class HomeScreen(Screen):
             "course_errors": int(last_summary.get("course_errors", 0) or 0),
             "paused": paths.auth_pause_file().exists(),
             "logged_in": logged_in,
+            "state_error": state_error,
         }
-        cached = app.status_cache()
+        cached = app.status_cache() if logged_in else None
         self._show_status(cached)
-        self.load_move_count(cfg)
-        if logged_in and cached is None:
+        if not state_error:
+            self.load_move_count(cfg)
+        if logged_in and cached is None and not self._local["paused"]:
             self.load_remote_status()
 
     def load_move_count(self, cfg: Config) -> None:
@@ -282,12 +294,19 @@ class HomeScreen(Screen):
             self.app.updated_from = previous or "an older version"  # type: ignore[attr-defined]
         self._move_count = count
         self._local["to_move"] = count
-        self._show_status(self.app.status_cache())  # type: ignore[attr-defined]
+        cached = (
+            self.app.status_cache()  # type: ignore[attr-defined]
+            if self._local.get("logged_in")
+            else None
+        )
+        self._show_status(cached)
 
     def _steps(self, remote: dict | None) -> list[tuple[str, str, str]]:
         """What needs doing, most important first: (message, key, action label)."""
         local = self._local
         steps: list[tuple[str, str, str]] = []
+        if local.get("state_error"):
+            steps.append((f"[red]{esc(local['state_error'])}[/red]", "d", "Run Doctor"))
         if local["paused"]:
             steps.append(
                 (
@@ -362,6 +381,8 @@ class HomeScreen(Screen):
         return steps
 
     def _show_status(self, remote: dict | None) -> None:
+        if self.app.cfg is None or not self.is_mounted:  # type: ignore[attr-defined]
+            return
         local = self._local
         steps = self._steps(remote)
         if steps:
@@ -389,11 +410,11 @@ class HomeScreen(Screen):
         )
         if remote is not None and remote.get("offline"):
             facts.append("[yellow]Stud.IP not reachable[/yellow] [dim](tried again in 1 min)[/dim]")
-        elif remote is not None:
+        elif remote is not None and "unread" in remote:
             facts.append(f"[b]{esc(remote['unread'])}[/b] unread")
         if remote is not None and remote.get("newer"):
             facts.append(
-                f"[cyan]{esc(remote['newer'])} available[/cyan] [dim](uv tool upgrade)[/dim]"
+                f"[cyan]{esc(remote['newer'])} available[/cyan] [dim](update studip-router)[/dim]"
             )
         self.query_one("#facts", Static).update("  ·  ".join(facts))
 
@@ -410,14 +431,14 @@ class HomeScreen(Screen):
         app: StudipRouterApp = self.app  # type: ignore[assignment]
         generation = app.status_generation
         try:
-            self._fetch_remote_status(app)
+            self._fetch_remote_status(app, generation)
         finally:
             app.status_fetching = False
         if app.status_generation != generation:  # changed meanwhile (news read, sync)
             app.invalidate_status()
             _to_ui(app, self.refresh_status)
 
-    def _fetch_remote_status(self, app: StudipRouterApp) -> None:
+    def _fetch_remote_status(self, app: StudipRouterApp, generation: int) -> None:
         cfg = app.cfg
         if cfg is None:
             return
@@ -446,11 +467,23 @@ class HomeScreen(Screen):
             newer = None
             if cfg.update_check:  # opt-in, best effort, at most once a week
                 newer = new_version.check()
+        except AuthFailed:
+            # Never misreport a wrong password as "offline": pause auto-sync and show login step.
+            with contextlib.suppress(OSError):
+                pause = paths.auth_pause_file()
+                pause.parent.mkdir(parents=True, exist_ok=True)
+                pause.write_text("login failed\n")
+            if app.status_generation == generation:
+                _to_ui(app, self.refresh_status)
+            return
         except Exception:  # status cards are best effort, never crash the app
-            # Say so, and do not ask again on every return to this screen.
+            if app.status_generation != generation:
+                return
             offline: dict = {"offline": True}
             app.set_status_cache(offline)
             _to_ui(app, self._show_status, offline)
+            return
+        if app.status_generation != generation:
             return
         remote = {
             "newer": newer,
@@ -483,8 +516,16 @@ class HomeScreen(Screen):
         self.action_run(option_id.removeprefix("next:"))
 
     def action_toggle_more(self) -> None:
-        HomeScreen.more = not HomeScreen.more
+        self.more = not self.more
         self._fill_actions(*self._next)
+
+    def action_open_folder(self) -> None:
+        cfg = self.app.cfg  # type: ignore[attr-defined]
+        if cfg is None:
+            self.notify("The config has a problem - press e to open it.", severity="error")
+            return
+        if problem := open_path(cfg.root):
+            self.notify(esc(problem), severity="warning")
 
     def action_run(self, key: str) -> None:
         if key == "login":
@@ -503,6 +544,7 @@ class HomeScreen(Screen):
         if problem:
             self.notify(esc(problem), severity="error")
         self.app.reload_config()  # type: ignore[attr-defined]
+        self.app.invalidate_status()  # type: ignore[attr-defined]
         self.refresh_status()
 
 
@@ -521,11 +563,19 @@ class StudipRouterApp(App):
     #who { width: auto; color: $text-muted; }
     #next { height: auto; min-height: 3; border: round $accent; padding: 0 1; margin: 1 2 0 2;
             border-title-color: $accent; border-title-style: bold; }
-    #facts { height: 1; padding: 0 3; margin-top: 1; color: $text-muted; }
+    #facts { height: auto; padding: 0 3; margin-top: 1; color: $text-muted; }
     #actions { height: 1fr; margin: 1 2; border: round $accent 50%; padding: 0 1; }
     #actions:focus { border: round $accent; }
-    .view-title { background: $accent 20%; color: $text; padding: 0 1; height: 1; }
+    .view-title {
+        background: $accent 20%;
+        color: $text;
+        padding: 0 1;
+        height: auto;
+        min-height: 1;
+    }
     .status { padding: 1 2; height: auto; }
+    .action-bar { height: auto; padding: 0 2 1 2; }
+    .action-bar Button { height: 1; border: none; padding: 0 2; margin-right: 1; min-width: 8; }
     .section { padding: 1 0 0 0; height: auto; }
     .section-title { color: $accent; text-style: bold; padding: 1 2 0 2; height: auto; }
     DataTable { height: 1fr; }
@@ -547,6 +597,7 @@ class StudipRouterApp(App):
               max-height: 90%; padding: 1 2; border: thick $accent;
               background: $surface; }
     .dialog OptionList { height: auto; max-height: 20; }
+    #help-scroll, #detail-scroll { height: auto; max-height: 24; }
     .help { width: 76; max-width: 100%; }
     .news-narrow #news-list { width: 100%; }
     .news-narrow #news-body { width: 100%; }
@@ -569,11 +620,11 @@ class StudipRouterApp(App):
         self.config_error = ""
         self._status: tuple[float, dict] | None = None  # (time, remote status)
         self.updated_from: str | None = None  # this version sorts synced files differently
+        self.status_fetching = False
+        self.status_generation = 0
 
     STATUS_TTL = 300  # seconds; the home screen must not hammer Stud.IP
     OFFLINE_TTL = 60  # not reachable: try again after a minute, not on every screen change
-    status_fetching = False
-    status_generation = 0
 
     def status_cache(self) -> dict | None:
         if self._status:
@@ -585,8 +636,9 @@ class StudipRouterApp(App):
     def set_status_cache(self, remote: dict) -> None:
         self._status = (time.monotonic(), remote)
 
-    def invalidate_status(self) -> None:
-        self._status = None
+    def invalidate_status(self, *, remote: bool = True) -> None:
+        if remote:
+            self._status = None
         self.status_generation += 1  # a fetch already running must not cache old numbers
 
     def on_mount(self) -> None:
@@ -655,10 +707,14 @@ class StudipRouterApp(App):
         factory = next((f for k, _, _, f in ACTIONS if k == key), None)
         if factory is None:
             return
-        if self.cfg is None:
+        if self.cfg is None and key != "d":
             self.notify("The config has a problem - press e to open it.", severity="error")
             return
-        if key in NEEDS_LOGIN and not auth.has_password(self.cfg.base_url, self.cfg.username):
+        if (
+            self.cfg is not None
+            and key in NEEDS_LOGIN
+            and not auth.has_password(self.cfg.base_url, self.cfg.username)
+        ):
             self.ask_password(lambda: self.push_screen(factory()))
             return
         self.push_screen(factory())
@@ -667,18 +723,7 @@ class StudipRouterApp(App):
         assert self.cfg is not None
         cfg = self.cfg
 
-        def got(password: str | None) -> None:
-            if not password:
-                return
-            try:
-                with StudipClient(cfg.base_url, cfg.username, password) as client:
-                    client.me()
-            except AuthFailed:
-                self.ask_password(then, "Wrong username or password.")
-                return
-            except ApiError as exc:
-                self.notify(str(exc), severity="error")
-                return
+        def finish_ok(password: str) -> None:
             try:
                 auth.set_password(cfg.base_url, cfg.username, password)
             except auth.AuthError as exc:
@@ -696,6 +741,26 @@ class StudipRouterApp(App):
             paths.auth_pause_file().unlink(missing_ok=True)  # resume auto-sync
             self.refresh_home(remote_changed=True)
             then()
+
+        def verify(password: str) -> None:
+            try:
+                with StudipClient(
+                    cfg.base_url, cfg.username, password, max_retries=1, timeout=15
+                ) as client:
+                    client.me()
+            except AuthFailed:
+                _to_ui(self, self.ask_password, then, "Wrong username or password.")
+                return
+            except ApiError as exc:
+                _to_ui(self, self.notify, str(exc), severity="error")
+                return
+            _to_ui(self, finish_ok, password)
+
+        def got(password: str | None) -> None:
+            if not password:
+                return
+            self.notify("Checking login…", timeout=3)
+            threading.Thread(target=verify, args=(password,), daemon=True).start()
 
         self.push_screen(PasswordScreen(cfg, error), got)
 
