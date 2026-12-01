@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 from typing import ClassVar
 
@@ -14,14 +17,42 @@ from textual.widgets import (
     Static,
 )
 
-from .. import paths
+from .. import auth, paths
 from ..api import ApiError, AuthFailed, StudipClient
 from ..config import Config
 from ..planner import Action, Kind
 from ..report import esc, summarize
+from ..state import StateError
 from ..sync import (
     SyncPlan,
 )
+
+
+def backup_name(cfg: Config) -> str:
+    """Actual backup filename next to the active profile's config."""
+    return f"{cfg.path.name}.bak"
+
+
+def open_path(path: Path, *, reveal: bool = False) -> str | None:
+    """Open ``path`` (or reveal it in its parent folder) without corrupting the TUI.
+
+    Returns an error message if opening failed, or None on success.
+    """
+    if not path.exists():
+        return "The file or folder is no longer there (moved or deleted)."
+    if sys.platform == "darwin":
+        cmd = ["open", "-R", str(path)] if reveal else ["open", str(path)]
+    else:
+        opener = shutil.which("xdg-open")
+        if opener is None:
+            return f"No file opener found (xdg-open missing). Path: {path}"
+        target = path.parent if (reveal and path.is_file()) else path
+        cmd = [opener, str(target)]
+    try:
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as exc:
+        return f"Could not open {path.name}: {exc}"
+    return None
 
 
 def clip(text: str, width: int) -> str:
@@ -139,13 +170,23 @@ class View(Screen):
     def idle(self) -> None:
         self._call(self._idle)
 
-    def _call(self, fn, *args) -> None:
+    def _call(self, fn, *args, **kwargs) -> None:
+        import contextlib
         import threading
 
         if threading.current_thread() is threading.main_thread():
-            fn(*args)
+            if self.is_mounted:
+                fn(*args, **kwargs)
         else:
-            self.app.call_from_thread(fn, *args)
+            loop = getattr(self.app, "_loop", None)
+            if not self.app.is_running or loop is None or loop.is_closed():
+                return
+            with contextlib.suppress(RuntimeError):
+                self.app.call_from_thread(self._safe_ui, fn, args, kwargs)
+
+    def _safe_ui(self, fn, args: tuple, kwargs: dict) -> None:
+        if self.is_mounted:
+            fn(*args, **kwargs)
 
     def _busy(self, done: int | None, total: int | None, text: str) -> None:
         bar = self.query_one("#busy", ProgressBar)
@@ -182,11 +223,15 @@ class View(Screen):
     def client(self, **options: float) -> StudipClient:
         return self.app.make_client(**options)  # type: ignore[attr-defined]
 
-    def check_login(self, exc: ApiError) -> None:
-        """From a worker: a rejected login pauses auto-sync and asks for the password,
-        so neither the UI nor the background job keeps trying a wrong one."""
+    def check_login(self, exc: Exception) -> None:
+        """From a worker: a rejected or missing login prompts for the password."""
         if isinstance(exc, AuthFailed):
-            self.app.call_from_thread(self._login_rejected)
+            self._call(self._login_rejected)
+        elif isinstance(exc, auth.AuthError):
+            self._call(self._login_needed, str(exc))
+
+    def _login_needed(self, reason: str) -> None:
+        self.app.ask_password(self.after_login, reason)  # type: ignore[attr-defined]
 
     def _login_rejected(self) -> None:
         pause = paths.auth_pause_file()
@@ -199,9 +244,29 @@ class View(Screen):
     def after_login(self) -> None:
         """Runs after a successful login following a rejected one."""
 
+    def _show_worker_error(self, message: str) -> None:
+        if self.query("#status"):
+            self.status(message)
+        else:
+            self.notify(message, severity="error")
+
+    def handle_worker_error(self, exc: Exception) -> str:
+        """Handle expected worker exceptions cleanly without crashing the app."""
+        self.idle()
+        if isinstance(exc, (ApiError, auth.AuthError)):
+            self.check_login(exc)
+        if isinstance(exc, (StateError, auth.AuthError)):
+            msg = f"[red]✗ {esc(exc)}[/red]"
+        else:
+            msg = error_text(exc)
+        self._call(self._show_worker_error, msg)
+        return msg
+
     def action_cursor(self, direction: str) -> None:
         focused = self.focused
-        method = getattr(focused, f"action_cursor_{direction}", None)
+        method = getattr(focused, f"action_cursor_{direction}", None) or getattr(
+            focused, f"action_scroll_{direction}", None
+        )
         if method:
             method()
 
