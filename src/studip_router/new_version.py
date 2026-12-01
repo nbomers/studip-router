@@ -82,7 +82,8 @@ def check(*, fetch: Callable[[], str | None] | None = None, now: float | None = 
             latest = (fetch or _fetch)()
         data = {"checked": now, "latest": latest or data.get("latest")}
         _save(data)
-    return cached_newer()
+    latest = data.get("latest")
+    return latest if isinstance(latest, str) and is_newer(latest) else None
 
 
 def hint(version: str) -> str:

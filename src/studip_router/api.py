@@ -213,6 +213,8 @@ class StudipClient:
                 log.warning("network error (%s), retrying in %ss", exc, delay)
                 self._sleep(delay)
                 continue
+            except httpx.HTTPError as exc:
+                raise ApiError(f"HTTP error for {url}: {exc}") from exc
             if response.status_code in RETRY_STATUS and attempt < self._max_retries:
                 delay = self._retry_after(response) or 2**attempt
                 response.close()
@@ -247,8 +249,12 @@ class StudipClient:
                 return self._read_json(response, url)
             except httpx.TransportError as exc:
                 if attempt == self._max_retries:
-                    raise ApiError(f"network error while reading JSON from {url}: {exc}") from exc
+                    raise Unreachable(
+                        f"network error while reading JSON from {url}: {exc}"
+                    ) from exc
                 self._sleep(2**attempt)
+            except httpx.HTTPError as exc:
+                raise ApiError(f"HTTP error while reading JSON from {url}: {exc}") from exc
         raise AssertionError("unreachable")
 
     @staticmethod
@@ -301,7 +307,11 @@ class StudipClient:
                     seen.add(item_id)
                 new += 1
                 yield item, included
-            total = _dict(_dict(doc.get("meta")).get("page")).get("total")
+            raw_total = _dict(_dict(doc.get("meta")).get("page")).get("total")
+            try:
+                total = int(raw_total) if raw_total is not None else None
+            except (TypeError, ValueError):
+                total = None
             offset += len(data)
             if not data or (total is not None and offset >= total):
                 return
@@ -440,13 +450,17 @@ class StudipClient:
         requests; only the file metadata needs one request per file.
         """
         try:
-            units = self._get_json(f"/courses/{course_id}/courseware-units")["data"]
+            units = [item for item, _ in self._paginate(f"/courses/{course_id}/courseware-units")]
         except AuthFailed:
             raise
-        except ApiError:
-            return []
+        except ApiError as exc:
+            if exc.no_access:
+                return []
+            raise
         file_ids: dict[str, str] = {}  # file-ref id -> page path
         for unit in units:
+            if not isinstance(unit, dict):
+                continue
             root = _rel_id(unit.get("relationships") or {}, "structural-element")
             if not root:
                 continue
@@ -456,14 +470,20 @@ class StudipClient:
                 doc = self._get_json(
                     f"/courseware-structural-elements/{root}", {"include": "containers.blocks"}
                 )
-                elements[root] = doc["data"]
+                root_data = doc.get("data")
+                if not isinstance(root_data, dict):
+                    continue
+                elements[root] = root_data
                 included += doc.get("included") or []
+                last_inc: list[dict[str, Any]] | None = None
                 for item, inc in self._paginate(
                     f"/courseware-structural-elements/{root}/descendants",
                     {"include": "containers.blocks"},
                 ):
                     elements[item["id"]] = item
-                    included += inc
+                    if inc is not last_inc:
+                        included += inc
+                        last_inc = inc
             except ApiError as exc:
                 # One unit closed to you (403/404) must not close the whole course:
                 # its normal files and the other units are still synced.

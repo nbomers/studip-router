@@ -374,6 +374,8 @@ def plan_course(
         )
         if match is not None:
             adopted.add(path_key(match))
+            ver_match = _SUFFIXED.match(match.name)
+            adopted_version = int(ver_match.group(2)) if ver_match else 1
             plan.actions.append(
                 Action(
                     Kind.ADOPT,
@@ -381,6 +383,7 @@ def plan_course(
                     file,
                     dest=match,
                     route=route,
+                    version=adopted_version,
                     note="already present locally",
                 )
             )
@@ -445,12 +448,21 @@ def plan_course(
         for fid, r in records.items()
         if fid not in remote_ids and fid not in replaced and not r.gone
     ]
+    try:
+        resolved_course_dir = course_dir.resolve()
+    except (OSError, RuntimeError):
+        resolved_course_dir = course_dir
     for action in plan.actions:
         if action.dest is None or action.kind in (Kind.SKIP, Kind.ERROR):
             continue
         if problem := path_problem(action.dest):
             action.kind, action.reason = Kind.ERROR, problem
-        elif not action.dest.resolve().is_relative_to(course_dir.resolve()):
+            continue
+        try:
+            inside = action.dest.resolve().is_relative_to(resolved_course_dir)
+        except (OSError, RuntimeError):
+            inside = False
+        if not inside:
             action.kind, action.reason = Kind.ERROR, "Target escapes the course folder (symlink)."
     return plan
 
@@ -519,13 +531,13 @@ def same_time(stored: str, remote: datetime) -> bool:
         return False
 
 
-_SUFFIXED = re.compile(r"^(.+?)_v\d{1,3}(\.[^.]+)?$")
+_SUFFIXED = re.compile(r"^(.+?)_v(\d{1,3})(\.[^.]+)?$")
 
 
 def _unsuffixed(name: str) -> str | None:
     """ "a_v2.pdf" -> "a.pdf" (the names this tool creates for versions)."""
     m = _SUFFIXED.match(name)
-    return f"{m.group(1)}{m.group(2) or ''}" if m else None
+    return f"{m.group(1)}{m.group(3) or ''}" if m else None
 
 
 def _plan_known(ctx: _Ctx, file: RemoteFile, record: FileRecord) -> None:
@@ -558,9 +570,11 @@ def _plan_known(ctx: _Ctx, file: RemoteFile, record: FileRecord) -> None:
         and record.content_id == file.content_id
     )
     if content_same:  # renamed, moved or re-described on Stud.IP; the content is the same
+        dest_for_unzip = path
         if (
             cfg.follow_renames
             and route is not None
+            and not route.skip
             and nfc(record.remote_name) != nfc(file.name)
             and record.version == 1
             and not is_locally_modified(record, st, path)
@@ -568,6 +582,7 @@ def _plan_known(ctx: _Ctx, file: RemoteFile, record: FileRecord) -> None:
             dest = path.with_name(route.name)
             if path_key(dest) != path_key(path) and not ctx.claims.taken(dest):
                 ctx.claims.claim(dest)
+                dest_for_unzip = dest
                 plan.actions.append(
                     Action(
                         Kind.MOVE,
@@ -579,6 +594,8 @@ def _plan_known(ctx: _Ctx, file: RemoteFile, record: FileRecord) -> None:
                         note=f"renamed on Stud.IP, was {path.name}",
                     )
                 )
+                if file.id in ctx.unzip_retry:
+                    _plan_unzip_retry(ctx, file, record, dest_for_unzip)
                 return
         plan.actions.append(
             Action(
@@ -592,6 +609,8 @@ def _plan_known(ctx: _Ctx, file: RemoteFile, record: FileRecord) -> None:
                 note="only details changed on Stud.IP",
             )
         )
+        if file.id in ctx.unzip_retry:
+            _plan_unzip_retry(ctx, file, record, dest_for_unzip)
         return
 
     if cfg.on_update == "skip":
@@ -802,7 +821,11 @@ def _ensure_dir(
         plan.actions.append(Action(Kind.MKDIR, plan.course.id, dest=directory))
         return True
     hint = ""
-    if " / " in str(directory.relative_to(plan.course_dir)):
+    try:
+        rel_dir = str(directory.relative_to(plan.course_dir))
+    except ValueError:
+        rel_dir = str(directory)
+    if " / " in rel_dir:
         hint = " (on macOS a Finder name 'A / B' is 'A : B' on disk)"
     plan.actions.append(
         Action(

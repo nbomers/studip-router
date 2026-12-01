@@ -89,18 +89,25 @@ def get_password(base_url: str, username: str) -> str:
 
 def set_password(base_url: str, username: str, password: str) -> None:
     """Store the password; raises AuthError (never containing it) if that fails."""
+    account = _account(base_url, username)
     try:
-        _os_keyring().set_password(SERVICE, _account(base_url, username), password)
+        _os_keyring().set_password(SERVICE, account, password)
     except keyring.errors.KeyringError as exc:
         raise _keychain_error(exc) from None
+    _session.pop(account, None)
 
 
 def delete_password(base_url: str, username: str) -> bool:
-    _session.pop(_account(base_url, username), None)
+    account = _account(base_url, username)
+    had_session = _session.pop(account, None) is not None
     try:
-        _os_keyring().delete_password(SERVICE, _account(base_url, username))
+        _os_keyring().delete_password(SERVICE, account)
     except keyring.errors.PasswordDeleteError:
-        return False
+        return had_session
+    except AuthError:
+        if had_session:
+            return True
+        raise
     except keyring.errors.KeyringError as exc:
         raise _keychain_error(exc) from None
     return True
