@@ -178,7 +178,8 @@ class ConfirmScreen(ModalScreen[bool]):
         with Vertical(classes="dialog"):
             yield Label(self.question, classes="question")
             if self.detail:
-                yield Static(self.detail, classes="detail")
+                with VerticalScroll(id="confirm-scroll", can_focus=False):
+                    yield Static(self.detail, classes="detail")
             with Horizontal(classes="buttons"):
                 yield Button(
                     "Yes  (y)",

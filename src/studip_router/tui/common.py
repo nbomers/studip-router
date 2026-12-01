@@ -276,8 +276,10 @@ class View(Screen):
             found.first(Static).update(text)
 
 
-def plan_summary(plan: SyncPlan) -> str:
-    """Confirm dialog text (markup): "[b]3 new[/b] · [b]1[/b] to the default folder"."""
+def plan_summary(plan: SyncPlan, *, limit: int = 15) -> str:
+    """Confirm dialog text (markup): headline plus the concrete files to sync."""
+    from ..report import STYLE, SYMBOL
+
     counts = summarize(plan)
     parts = []
     for key, label in (
@@ -296,7 +298,45 @@ def plan_summary(plan: SyncPlan) -> str:
     skipped = sum(skipped_reasons(plan).values())
     if skipped:
         parts.append(f"[dim]{skipped} not downloaded[/dim]")
-    return " · ".join(parts) or "nothing to do"
+    headline = " · ".join(parts) or "nothing to do"
+
+    items: list[tuple[int, str, str, Action]] = []
+    courses_with_changes: set[str] = set()
+    for course_plan in plan.plans:
+        short_course = Path(course_plan.course.target).name or course_plan.course.name
+        for a in course_plan.actions:
+            if a.kind in (Kind.SKIP, Kind.ERROR, Kind.MKDIR):
+                continue
+            courses_with_changes.add(course_plan.course.id)
+            priority = 0 if is_default_routed(a) else (1 if a.transfers else 2)
+            local = (
+                rel(a.dest, course_plan.course_dir) if a.dest else (a.file.name if a.file else "")
+            )
+            items.append((priority, short_course, local, a))
+    if not items:
+        return headline
+    items.sort(key=lambda item: item[0])
+    multi_course = len(courses_with_changes) > 1
+    tag_map = {
+        Kind.NEW_VERSION: "[dim](new version)[/dim]",
+        Kind.OVERWRITE: "[dim](updated)[/dim]",
+        Kind.MOVE: "[dim](renamed)[/dim]",
+        Kind.ADOPT: "[dim](already on disk)[/dim]",
+        Kind.REFRESH: "[dim](metadata)[/dim]",
+        Kind.UNZIP: "[dim](unzip)[/dim]",
+    }
+    lines = [headline, ""]
+    for _, short_course, local, a in items[:limit]:
+        flagged = is_default_routed(a)
+        sym = "[yellow]![/]" if flagged else f"[{STYLE[a.kind]}]{SYMBOL[a.kind]}[/]"
+        course_prefix = f"[b]{esc(clip(short_course, 22))}[/] · " if multi_course else ""
+        tag = "[yellow](default folder)[/yellow]" if flagged else tag_map.get(a.kind, "")
+        suffix = f"  {tag}" if tag else ""
+        lines.append(f"  {sym} {course_prefix}{esc(clip(local, 48))}{suffix}")
+    more = len(items) - limit
+    if more > 0:
+        lines.append(f"  [dim]… and {more} more (choose No to browse the full list)[/dim]")
+    return "\n".join(lines)
 
 
 def plan_summary_short(plan: SyncPlan) -> str:

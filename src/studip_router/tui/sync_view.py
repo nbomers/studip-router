@@ -767,19 +767,27 @@ class SyncView(View):
             f"Syncing [b]{total}[/b] change(s)…  [dim]Esc stops after the current file[/dim]"
         )
 
+    def _action_label(self, action: Action) -> str:
+        if action.dest is None:
+            return action.file.name if action.file else ""
+        course = self.cfg.courses.get(action.course_id)
+        if course is not None:
+            return rel(action.dest, self.cfg.course_dir(course))
+        return rel(action.dest, self.cfg.root)
+
     def _log_action(self, action: Action) -> None:
         self.query_one("#progress", ProgressBar).advance(1)
-        name = action.dest.name if action.dest else ""
+        name = self._action_label(action)
         self.query_one(RichLog).write(
-            f"[{STYLE[action.kind]}]{SYMBOL[action.kind]}[/] {esc(clip(name, 60))}"
+            f"[{STYLE[action.kind]}]{SYMBOL[action.kind]}[/] {esc(clip(name, 70))}"
             + ("" if action.kind is Kind.DOWNLOAD else f"  [dim]{action.kind.value}[/]")
         )
 
     def _log_failed(self, action: Action, message: str) -> None:
         self.query_one("#progress", ProgressBar).advance(1)
-        name = action.dest.name if action.dest else ""
+        name = self._action_label(action)
         self.query_one(RichLog).write(
-            f"[red]✗[/] {esc(clip(name, 60))}  [dim]{esc(clip(self.short_paths(message), 80))}[/]"
+            f"[red]✗[/] {esc(clip(name, 70))}  [dim]{esc(clip(self.short_paths(message), 80))}[/]"
         )
 
     def _finish_run(self, result) -> None:

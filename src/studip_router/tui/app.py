@@ -593,17 +593,19 @@ class StudipRouterApp(App):
     }
     .report { width: 90; max-width: 100%; }
     #report-body { height: 12; }
-    .dialog { width: 72; max-width: 100%; overflow-y: auto; height: auto;
+    .dialog { width: 82; max-width: 100%; overflow-y: auto; height: auto;
               max-height: 90%; padding: 1 2; border: thick $accent;
               background: $surface; }
     .dialog OptionList { height: auto; max-height: 20; }
     #help-scroll, #detail-scroll { height: auto; max-height: 24; }
+    #confirm-scroll { height: auto; max-height: 16; margin-bottom: 1; }
     .help { width: 76; max-width: 100%; }
     .news-narrow #news-list { width: 100%; }
     .news-narrow #news-body { width: 100%; }
     #plan-filter { height: 3; }
     .question { text-style: bold; margin-bottom: 1; }
     .detail { color: $text-muted; margin-bottom: 1; }
+    #confirm-scroll .detail { margin-bottom: 0; }
     .buttons { height: auto; align-horizontal: right; margin-top: 1; }
     .switch-row { height: auto; margin-top: 1; }
     .switch-label { width: 1fr; padding: 1 1 0 1; }
