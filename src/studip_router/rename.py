@@ -37,13 +37,20 @@ class RenameOptions:
         return replace(self, **values)
 
 
+_INT_FORMAT_TYPES = frozenset("bdoxXnc")
+
+
 class _Formatter(string.Formatter):
     """str.format with two twists: numeric strings accept int format specs
     ({1:02} on "7" gives "07"), and missing groups render as ""."""
 
     def format_field(self, value: Any, format_spec: str) -> str:
-        if isinstance(value, str) and value.isdigit() and format_spec:
-            value = int(value)
+        if isinstance(value, str) and format_spec:
+            spec_type = format_spec[-1] if format_spec[-1].isalpha() else ""
+            if value == "" and spec_type in _INT_FORMAT_TYPES:
+                return ""
+            if value.isascii() and value.isdigit() and spec_type != "s":
+                value = int(value)
         return super().format_field(value, format_spec)
 
     def get_field(self, field_name: str, args: Any, kwargs: Any) -> Any:
@@ -98,11 +105,23 @@ def render(template: str, variables: dict[str, Any]) -> str:
 _SHORT_NUMBER = r"(?<![^\s_\-.(\[#])(\d{{1,{n}}})(?![^\s_\-.)\]])"
 
 
+def _strip_prefix(stem: str, prefix: str) -> str | None:
+    target = prefix.casefold()
+    if not target or not stem.casefold().startswith(target):
+        return None
+    # Match exact character boundary even when casefold changes length ("ß" <-> "ss").
+    for end in range(1, len(stem)):
+        if stem[:end].casefold() == target:
+            return stem[end:]
+    return None
+
+
 def normalise(name: str, options: RenameOptions, mime_type: str = "") -> str:
     stem, ext = split_ext(nfc(name))
     for prefix in options.strip_prefixes:
-        if stem.casefold().startswith(prefix.casefold()) and len(stem) > len(prefix):
-            stem = stem[len(prefix) :]
+        stripped = _strip_prefix(stem, prefix)
+        if stripped is not None:
+            stem = stripped
             break
     if options.umlauts == "transliterate":
         stem = stem.translate(TRANSLIT)

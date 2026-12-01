@@ -4,8 +4,10 @@
 #          then in ~/.zshrc, before compinit: fpath=(~/.zfunc $fpath)
 
 _studip_courses() {
-  local -a courses
-  courses=(${(f)"$(command studip _complete courses 2>/dev/null)"})
+  local -a courses pflags
+  local prof="${opt_args[-p]:-${opt_args[--profile]}}"
+  [[ -n "$prof" ]] && pflags=(-p "$prof")
+  courses=(${(f)"$(command studip _complete courses "${pflags[@]}" 2>/dev/null)"})
   courses=(${courses//:/\\:})
   courses=(${courses/$'\t'/:})
   _describe -t courses 'course' courses
@@ -53,10 +55,12 @@ _studip() {
   case $state in
     command) _describe -t commands 'studip command' commands ;;
     args)
+      local -a common_cfg
+      common_cfg=('(-c --config)'{-c,--config}'[Use this config file]:file:_files')
       case $line[1] in
-        open) _arguments '1:course:_studip_courses' ;;
+        open) _arguments "${common_cfg[@]}" '1:course:_studip_courses' ;;
         sync)
-          _arguments \
+          _arguments "${common_cfg[@]}" \
             '--course[Course]:course:_studip_courses' \
             '(-s --semester)'{-s,--semester}'[Semester]:semester:(current all)' \
             '(-n --dry-run)'{-n,--dry-run}'[Only show the plan]' \
@@ -65,29 +69,64 @@ _studip() {
             '(-q --quiet)'{-q,--quiet}'[Only print problems]' \
             '--notify[Desktop notification]' ;;
         reorganize)
-          _arguments \
+          _arguments "${common_cfg[@]}" \
             '--course[Course]:course:_studip_courses' \
             '(-n --dry-run)'{-n,--dry-run}'[Only show what would move]' \
             '(-y --yes)'{-y,--yes}'[Do not ask]' ;;
         undo) _arguments '(-y --yes)'{-y,--yes}'[Do not ask]' ;;
         history) _arguments '(-l --limit)'{-l,--limit}'[Number of files]:number:' ;;
-        semester) _arguments '(-n --dry-run)'{-n,--dry-run}'[Only show the plan]' \
+        semester) _arguments "${common_cfg[@]}" '(-n --dry-run)'{-n,--dry-run}'[Only show the plan]' \
           '(-y --yes)'{-y,--yes}'[Accept every suggestion]' \
           '--keep-root[No new semester folder]' '--read-only[Make archived files read-only]' ;;
         completion) _arguments '1:shell:(zsh bash fish)' ;;
-        news) _arguments '--course[Course]:course:_studip_courses' '--all[Include read ones]' '--keep-unread[Do not mark as read]' ;;
-        merge) _arguments '--course[Course]:course:_studip_courses' '--force[Download iCloud-only PDFs]' ;;
-        dates) _arguments '--days[Changes of the last N days]:days:' '--offline[Do not contact Stud.IP]' '--ics[Write a calendar file]:file:_files' ;;
-        status) _arguments '--offline[Do not contact Stud.IP]' ;;
+        news) _arguments "${common_cfg[@]}" '--course[Course]:course:_studip_courses' '--all[Include read ones]' '--keep-unread[Do not mark as read]' ;;
+        merge) _arguments "${common_cfg[@]}" '--course[Course]:course:_studip_courses' '--force[Download iCloud-only PDFs]' ;;
+        dates) _arguments "${common_cfg[@]}" '--days[Changes of the last N days]:days:' '--offline[Do not contact Stud.IP]' '--ics[Write a calendar file]:file:_files' ;;
+        status) _arguments "${common_cfg[@]}" '--offline[Do not contact Stud.IP]' ;;
         doctor) _arguments '--offline[Do not contact Stud.IP]' '--test-notification[Send a test notification]' ;;
-        courses) _arguments '(-s --semester)'{-s,--semester}'[Semester]:semester:(current all)' ;;
-        init) _arguments '--force[Overwrite config]' ;;
-        auth) _values 'auth command' login status logout ;;
-        config) _values 'config command' path validate edit set remove-course ;;
-        schedule) _values 'schedule command' install uninstall status run-now ;;
-        ignore) _values 'ignore command' add list remove ;;
-        pdf-password) _values 'pdf-password command' set list remove ;;
-        rules) _values 'rules command' list test suggest ;;
+        courses) _arguments "${common_cfg[@]}" '(-s --semester)'{-s,--semester}'[Semester]:semester:(current all)' ;;
+        init) _arguments "${common_cfg[@]}" '--force[Overwrite config]' ;;
+        auth)
+          _arguments -C '1:subcommand:(login status logout)' '*::arg:->sub'
+          [[ $state == sub ]] && _arguments "${common_cfg[@]}" ;;
+        config)
+          _arguments -C '1:subcommand:(path validate edit set remove-course)' '*::arg:->sub'
+          if [[ $state == sub ]]; then
+            case $line[1] in
+              remove-course) _arguments "${common_cfg[@]}" '(-y --yes)'{-y,--yes}'[Do not ask]' '1:course:_studip_courses' ;;
+              validate|edit|set) _arguments "${common_cfg[@]}" ;;
+            esac
+          fi ;;
+        schedule)
+          _arguments -C '1:subcommand:(install uninstall status run-now)' '*::arg:->sub'
+          if [[ $state == sub && $line[1] == install ]]; then
+            _arguments '--every[Interval in minutes]:minutes:' '(-y --yes)'{-y,--yes}'[Do not ask]'
+          fi ;;
+        ignore)
+          _arguments -C '1:subcommand:(add list remove)' '*::arg:->sub'
+          [[ $state == sub && $line[1] == add ]] && _arguments "${common_cfg[@]}" ;;
+        pdf-password)
+          _arguments -C '1:subcommand:(set list remove)' '*::arg:->sub'
+          if [[ $state == sub ]]; then
+            case $line[1] in
+              set|remove) _arguments "${common_cfg[@]}" '1:course:_studip_courses' ;;
+              list) _arguments "${common_cfg[@]}" ;;
+            esac
+          fi ;;
+        rules)
+          _arguments -C '1:subcommand:(list test suggest)' '*::arg:->sub'
+          if [[ $state == sub ]]; then
+            case $line[1] in
+              list) _arguments "${common_cfg[@]}" '1:course:_studip_courses' ;;
+              test) _arguments "${common_cfg[@]}" '1:course:_studip_courses' \
+                '(-f --folder)'{-f,--folder}'[Stud.IP folder]:folder:' \
+                '--size[File size in MB]:mb:' '--mime[MIME type]:mime:' \
+                '--date[Change date]:date:' '--description[Description]:text:' \
+                '--folder-type[Stud.IP folder type]:type:' ;;
+              suggest) _arguments "${common_cfg[@]}" '--course[Course]:course:_studip_courses' \
+                '--write[Append to config]' '(-y --yes)'{-y,--yes}'[Do not ask]' ;;
+            esac
+          fi ;;
       esac ;;
   esac
 }

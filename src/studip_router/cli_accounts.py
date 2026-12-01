@@ -109,19 +109,27 @@ def config_validate(config: ConfigOpt = None) -> None:
 def config_set(
     key: Annotated[str, typer.Argument(help="Dotted key, e.g. sync.on_update")],
     value: Annotated[str, typer.Argument(help='TOML value: skip, true, 200, "text"')],
+    config: ConfigOpt = None,
 ) -> None:
     """Change one setting in place (comments are kept; the result is validated)."""
+    from tomlkit.exceptions import TOMLKitError
 
     from .config_edit import set_value
 
+    path = config.expanduser() if config is not None else paths.config_file()
     try:
         parsed = tomllib.loads(f"v = {value}")["v"]
     except tomllib.TOMLDecodeError:
         parsed = value  # bare words are strings: `studip config set sync.on_update skip`
     try:
-        set_value(paths.config_file(), tuple(key.split(".")), parsed)
+        set_value(path, tuple(key.split(".")), parsed)
     except ConfigError as exc:
         raise fail(f"not changed: {'; '.join(exc.problems)}", 2) from None
+    except (OSError, TOMLKitError, TypeError) as exc:
+        raise fail(f"not changed: {exc}", 2) from None
+    if OPTS.json:
+        emit_json({"key": key, "value": parsed})
+        return
     console.print(f"[green]✓[/green] {esc(key)} = {esc(repr(parsed))}")
 
 
@@ -129,6 +137,7 @@ def config_set(
 def config_remove_course(
     course: Annotated[str, typer.Argument(help="Course id, folder or name from the config.")],
     yes: Annotated[bool, typer.Option("--yes", "-y", help="Do not ask.")] = False,
+    config: ConfigOpt = None,
 ) -> None:
     """Remove a course and its rules from the config (e.g. one you left on Stud.IP).
 
@@ -136,7 +145,9 @@ def config_remove_course(
     """
     from .config_edit import remove_course
 
-    cfg = load_config(None)
+    cfg = load_config(config)
+    if OPTS.json and not yes:
+        raise fail("with --json, add --yes to confirm removal", 2)
     wanted = course.casefold()
     found = [
         c
@@ -167,16 +178,16 @@ def config_remove_course(
 
 
 @config_app.command("edit")
-def config_edit() -> None:
+def config_edit(config: ConfigOpt = None) -> None:
     """Open the config in $EDITOR and validate it afterwards."""
-    path = paths.config_file()
+    path = config.expanduser() if config is not None else paths.config_file()
     if not path.exists():
         raise fail(f"{path} does not exist; run `studip init` first")
     from .config_edit import open_in_editor
 
     if problem := open_in_editor(path):
         raise fail(problem)
-    config_validate(None)
+    config_validate(path)
 
 
 @pdf_app.command("set")

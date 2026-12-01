@@ -18,8 +18,8 @@ from .config import Config
 from .fsutil import (
     exclusive_lock,
     fsync_dir,
+    local_stat,
     move_no_clobber,
-    nfc,
     path_key,
     path_problem,
     sha256_file,
@@ -34,6 +34,13 @@ from .suggest import FOLDER_TYPES
 
 log = logging.getLogger(__name__)
 FOLDER_TYPE_CATEGORIES = frozenset(FOLDER_TYPES.values())
+
+
+def _inside_dir(target: Path, base: Path) -> bool:
+    try:
+        return target.resolve().is_relative_to(base.resolve())
+    except (OSError, RuntimeError):
+        return False
 
 
 @dataclass(frozen=True)
@@ -70,9 +77,9 @@ def plan_reorganize(cfg: Config, state: State, course_id: str | None = None) -> 
             continue
         route_file = build_router(cfg, course)
         course_dir = cfg.course_dir(course)
-        # The semester is not stored per file: a rename template that uses it keeps
+        # The semester is not stored per file: a rename template that uses {semester} keeps
         # the name the sync gave the file instead of renaming it to "_name.pdf".
-        semester_rules = {r.id for r in course.rules if r.rename and "semester" in r.rename}
+        semester_rules = {r.id for r in course.rules if r.rename and "{semester" in r.rename}
         for record in sorted(state.for_course(cid).values(), key=lambda r: r.local_path):
             src = Path(record.local_path)
             if extracted_instead(src):
@@ -105,7 +112,7 @@ def plan_reorganize(cfg: Config, state: State, course_id: str | None = None) -> 
             problem = ""
             if issue := path_problem(dst):
                 problem = issue
-            elif not dst.resolve().is_relative_to(course_dir.resolve()):
+            elif not _inside_dir(dst, course_dir):
                 problem = "target escapes the configured course folder (symlink)"
             elif not src.exists():
                 problem = "source missing (moved by hand?)"
@@ -136,7 +143,7 @@ def pending_moves(cfg: Config, state: State) -> list[Move]:
     """
     try:
         moves = plan_reorganize(cfg, state)
-    except OSError:
+    except (OSError, RuntimeError):
         return []
     return [
         m
@@ -159,24 +166,25 @@ def _apply_reorganize(moves: list[Move], state: State) -> tuple[int, list[tuple[
         if move.problem:
             continue
         try:
-            if move.course_dir is not None and not move.dst.resolve().is_relative_to(
-                move.course_dir.resolve()
-            ):
+            if move.course_dir is not None and not _inside_dir(move.dst, move.course_dir):
                 raise OSError("Target escapes the configured course folder (symlink).")
             if not move.dst.parent.is_dir():
                 move.dst.parent.mkdir(parents=True)
                 state.journal(run_id, "mkdir", str(move.dst.parent))
             state.journal(run_id, "move-intent", str(move.dst), src=str(move.src))
             move_no_clobber(move.src, move.dst)
-        except OSError as exc:
-            state.journal(run_id, "move-aborted", str(move.dst), src=str(move.src))
+        except (OSError, RuntimeError) as exc:
+            # Only mark aborted if no hardlink duplicate remains at dst.
+            duplicate = move.src.exists() and move.dst.exists() and move.src.samefile(move.dst)
+            if not duplicate:
+                state.journal(run_id, "move-aborted", str(move.dst), src=str(move.src))
             failed.append((move, str(exc)))
             continue
         state.journal(run_id, "move", str(move.dst), src=str(move.src))
         state.upsert(
             replace(
                 move.record,
-                local_path=nfc(str(move.dst)),
+                local_path=str(move.dst),
                 rule_id=move.rule_id,
                 routed_by_default=move.by_default,
             )
@@ -205,7 +213,16 @@ def plan_undo(state: State) -> tuple[int | None, list[UndoStep]]:
         if r["mode"] == "undo" and r["summary"]
         if (summary := json.loads(r["summary"])).get("complete", True)
     }
-    run = next((r for r in runs if r["mode"] == "reorganize" and r["run_id"] not in undone), None)
+    run = None
+    entries = []
+    for candidate in runs:
+        if candidate["mode"] != "reorganize" or candidate["run_id"] in undone:
+            continue
+        cand_entries = state.journal_entries(candidate["run_id"])
+        if any(e["op"] in ("move", "move-intent", "mkdir") for e in cand_entries):
+            run = candidate
+            entries = cand_entries
+            break
     if run is None:
         return None, []
     completed = {
@@ -216,7 +233,6 @@ def plan_undo(state: State) -> tuple[int | None, list[UndoStep]]:
         for seq in summary.get("completed_steps", [])
     }
     steps = []
-    entries = state.journal_entries(run["run_id"])
     completed_moves = {(e["src"], e["dst"]) for e in entries if e["op"] in ("move", "move-aborted")}
     records = {path_key(r.local_path): r for r in state.all()}
     for entry in reversed(entries):
@@ -236,8 +252,11 @@ def plan_undo(state: State) -> tuple[int | None, list[UndoStep]]:
                     steps.append(UndoStep("unlink-hardlink", str(src), str(dst), seq=entry["seq"]))
                 continue  # an occupied original is never replaced
             record = records.get(path_key(src)) or records.get(path_key(dst))
+            st_dst = local_stat(dst)
             if record is None or record.local_digest is None:
                 problem = "unfinished move has no verifiable digest; inspect both paths"
+            elif st_dst is None or st_dst.dataless:
+                problem = "unfinished move target is only in iCloud; inspect both paths"
             elif sha256_file(dst) != record.local_digest:
                 problem = "unfinished move target was modified; inspect both paths"
             steps.append(UndoStep("move", str(src), str(dst), problem, entry["seq"]))
@@ -270,7 +289,7 @@ def _apply_undo(state: State, run_id: int, steps: list[UndoStep]) -> int:
             move_no_clobber(Path(step.dst), Path(step.src))
             record = by_path.get(path_key(step.dst)) or by_path.get(path_key(step.src))
             if record:
-                state.upsert(replace(record, local_path=nfc(step.src)))
+                state.upsert(replace(record, local_path=step.src))
             state.journal(undo_run, "move", step.src, src=step.dst)
             undone += 1
         elif step.op == "unlink-hardlink" and step.src:
@@ -281,10 +300,11 @@ def _apply_undo(state: State, run_id: int, steps: list[UndoStep]) -> int:
                 undone += 1
         elif step.op == "mkdir":
             directory = Path(step.dst)
-            if directory.is_dir() and not any(directory.iterdir()):
-                directory.rmdir()  # only empty folders this tool created
-            elif directory.exists():
-                continue
+            try:
+                if directory.is_dir() and not any(directory.iterdir()):
+                    directory.rmdir()  # only empty folders this tool created
+            except OSError as exc:
+                log.warning("could not remove empty folder %s: %s", directory, exc)
         if step.seq is not None:
             completed.append(step.seq)
             state.checkpoint_run(

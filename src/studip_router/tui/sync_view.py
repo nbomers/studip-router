@@ -9,7 +9,9 @@ from rich.text import Text
 from textual import on, work
 from textual.app import ComposeResult
 from textual.binding import Binding
+from textual.containers import Horizontal
 from textual.widgets import (
+    Button,
     DataTable,
     Footer,
     Input,
@@ -20,16 +22,18 @@ from textual.widgets import (
 
 from .. import paths
 from ..api import ApiError
+from ..auth import AuthError
+from ..config import Config
 from ..dates import Change, check_dates
 from ..fsutil import Locked
-from ..planner import Action, Kind, SkipReason, exclusion_detail
+from ..planner import Action, CoursePlan, Kind, SkipReason, exclusion_detail
 from ..reorganize import (
     pending_moves,
 )
 from ..report import STYLE, SYMBOL, esc, reorganize_hint, summarize, unlocked_lines
 from ..rules import parse_rules
 from ..sorting_report import report_text
-from ..state import State
+from ..state import State, StateError
 from ..suggest import (
     local_subdirs,
     name_pattern,
@@ -46,9 +50,9 @@ from .common import (
     View,
     _names,
     clip,
-    error_text,
     is_default_routed,
     is_program,
+    open_path,
     plan_summary,
     plan_summary_short,
     rel,
@@ -82,14 +86,16 @@ class SyncView(View):
     BINDINGS: ClassVar = [
         # The footer shows what fits in 80 columns; the rest is in ? and the status lines.
         Binding("escape,q", "back", "Back"),
-        Binding("s,enter", "start", "Sync now"),
+        Binding("s", "start", "Sync now"),
         Binding("d", "details", "Details"),
         Binding("slash", "filter", "Filter"),
         Binding("plus", "add_rule", "Rule"),
         Binding("b", "report", "Sorted wrong?"),
+        Binding("f", "open_folder", "Open folder", show=False),
         Binding("v", "toggle_skipped", "Show skipped", show=False),
         Binding("i", "ignore", "Never download", show=False),
         Binding("c", "courses", "Courses", show=False),
+        Binding("enter", "enter_action", "Details", show=False),
         Binding("right_square_bracket", "page(1)", "Next page", show=False),
         Binding("left_square_bracket", "page(-1)", "Previous page", show=False),
         Binding("ctrl+r", "refresh", "Refresh", show=False),
@@ -102,6 +108,7 @@ class SyncView(View):
         super().__init__()
         self.auto = auto
         self.plan: SyncPlan | None = None
+        self._plan_cfg: Config | None = None
         self.page = 0
         self.page_size = 500
         self.show_skipped = False
@@ -113,8 +120,14 @@ class SyncView(View):
     def compose(self) -> ComposeResult:
         yield from self.compose_header()
         yield Static("Fetching course data from Stud.IP…", id="status", classes="status")
+        with Horizontal(classes="action-bar"):
+            yield Button("Sync now (s)", variant="primary", id="btn-sync")
+            yield Button("Details (d)", id="btn-details")
+            yield Button("Filter (/)", id="btn-filter")
+            yield Button("Open folder (f)", id="btn-folder")
+            yield Button("Refresh", id="btn-refresh")
         yield Input(
-            placeholder="Filter course, source or target · Tab returns to the list",
+            placeholder="Filter course, source or target · Enter returns · Esc clears",
             id="plan-filter",
         )
         yield DataTable(id="plan", cursor_type="row", zebra_stripes=True)
@@ -157,6 +170,59 @@ class SyncView(View):
         self.query_one(DataTable).focus()
         self.load_plan()
 
+    def on_screen_resume(self) -> None:
+        """Reload preview if config changed while away (e.g. Settings or Courses)."""
+        if not self.running and self._plan_cfg is not None and self.app.cfg is not self._plan_cfg:  # type: ignore[attr-defined]
+            self.action_refresh()
+
+    @on(Button.Pressed, "#btn-sync")
+    def _btn_sync(self) -> None:
+        self.action_start()
+
+    @on(Button.Pressed, "#btn-details")
+    def _btn_details(self) -> None:
+        self.action_details()
+
+    @on(Button.Pressed, "#btn-filter")
+    def _btn_filter(self) -> None:
+        self.action_filter()
+
+    @on(Button.Pressed, "#btn-folder")
+    def _btn_folder(self) -> None:
+        self.action_open_folder()
+
+    @on(Button.Pressed, "#btn-refresh")
+    def _btn_refresh(self) -> None:
+        self.action_refresh()
+
+    def _sync_buttons(self) -> None:
+        has_rows = bool(getattr(self, "row_actions", []))
+        btn_sync = self.query_one("#btn-sync", Button)
+        btn_sync.label = "Reload preview" if self.used else "Sync now (s)"
+        btn_sync.disabled = self.running or (
+            not self.used and (self.plan is None or not self._todo())
+        )
+        self.query_one("#btn-details", Button).disabled = self.running or not has_rows
+        self.query_one("#btn-filter", Button).disabled = self.running or (
+            not has_rows and not self.query_one("#plan-filter", Input).value
+        )
+        self.query_one("#btn-refresh", Button).disabled = self.running
+
+    def action_open_folder(self) -> None:
+        target = self.cfg.root
+        rows = getattr(self, "row_actions", [])
+        table = self.query_one(DataTable)
+        if not self.running and rows and 0 <= table.cursor_row < len(rows):
+            action = rows[table.cursor_row]
+            if action.dest is not None and action.dest.parent.exists():
+                target = action.dest.parent
+            elif (course := self.cfg.courses.get(action.course_id)) is not None:
+                cdir = self.cfg.course_dir(course)
+                if cdir.exists():
+                    target = cdir
+        if problem := open_path(target):
+            self.notify(esc(problem), severity="error")
+
     @work(thread=True, exclusive=True)
     def load_plan(self) -> None:
         self.busy(text="Asking Stud.IP for your courses…")
@@ -166,9 +232,10 @@ class SyncView(View):
                 done, total, f"Reading course [b]{done + 1}/{total}[/b]: {esc(clip(title, 50))}…"
             )
 
+        cfg = self.cfg
         try:  # two retries (3 s): offline shows quickly, a hiccup is still survived
             with self.client(max_retries=2) as client, State(paths.state_db()) as state:
-                plan = build_plan(client, self.cfg, state, on_course=progress)
+                plan = build_plan(client, cfg, state, on_course=progress)
                 complete = (  # every configured course listed all its files
                     not plan.errors
                     and not plan.closed
@@ -183,16 +250,17 @@ class SyncView(View):
                     state.forget_failures_except(
                         {a.file.id for p in plan.plans for a in p.actions if a.file}
                     )
-        except ApiError as exc:
-            self.idle()
-            self.check_login(exc)
-            self.app.call_from_thread(self.status, error_text(exc))
+        except (ApiError, AuthError, StateError) as exc:
+            self.handle_worker_error(exc)
             return
-        self.idle()
-        self.app.call_from_thread(self.show_plan, plan)
+        finally:
+            self.idle()
+        self._call(self.show_plan, plan, cfg)
 
-    def show_plan(self, plan: SyncPlan) -> None:
+    def show_plan(self, plan: SyncPlan, cfg: Config | None = None) -> None:
         self.plan = plan
+        if cfg is not None:
+            self._plan_cfg = cfg
         self.used = False
         # Back from a finished or stopped run: the table again, not the old log.
         self.query_one("#progress", ProgressBar).display = False
@@ -215,14 +283,12 @@ class SyncView(View):
             return 3 if a.kind is Kind.SKIP else 2
 
         query = self.query_one("#plan-filter", Input).value.casefold().strip()
-        matched = 0
-        start = self.page * self.page_size
         programs = 0
+        matched_items: list[tuple[Action, CoursePlan, str, str, str]] = []
         for course_plan in plan.plans:
             name = course_plan.course.name or course_plan.course.target
             # the local folder name is short and the one you know ("Analysis I")
             short = Path(course_plan.course.target).name or name
-            exclude = self.cfg.course_exclude(course_plan.course)
             for a in sorted(course_plan.actions, key=order):
                 if a.file is not None and a.kind is not Kind.SKIP and is_program(a.file.name):
                     programs += 1
@@ -232,33 +298,38 @@ class SyncView(View):
                 local = rel(a.dest, course_plan.course_dir) if a.dest else ""
                 if query and query not in f"{name} {remote} {local}".casefold():
                     continue
-                matched += 1
-                if not start < matched <= start + self.page_size:
-                    continue
-                note, note_style = why(a)
-                if (
-                    a.kind is Kind.SKIP
-                    and a.file is not None
-                    and a.reason in EXCLUSIONS
-                    and (detail := exclusion_detail(a.file, exclude))
-                ):
-                    note = f"{a.reason}: {detail}"
-                flagged = is_default_routed(a)
-                row_style = "yellow" if flagged else ("dim" if a.kind is Kind.SKIP else "")
-                self.row_actions.append(a)
-                cells = [Text("!" if flagged else SYMBOL[a.kind], style=STYLE[a.kind])]
-                if self._with_course:
-                    color = row_style or course_color(course_plan.course.id)
-                    cells.append(Text(clip(short, 20), style=color))
-                cells += [
-                    Text(clip(remote, 34), style=row_style),
-                    Text(clip(local, 40), style=row_style),
-                    Text(note, style=note_style),
-                ]
-                table.add_row(*cells)
+                matched_items.append((a, course_plan, short, remote, local))
+        matched = len(matched_items)
+        last_page = max(0, (matched - 1) // self.page_size)
+        self.page = max(0, min(self.page, last_page))
+        start = self.page * self.page_size
+        for a, course_plan, short, remote, local in matched_items[start : start + self.page_size]:
+            exclude = self.cfg.course_exclude(course_plan.course)
+            note, note_style = why(a)
+            if (
+                a.kind is Kind.SKIP
+                and a.file is not None
+                and a.reason in EXCLUSIONS
+                and (detail := exclusion_detail(a.file, exclude))
+            ):
+                note = f"{a.reason}: {detail}"
+            flagged = is_default_routed(a)
+            row_style = "yellow" if flagged else ("dim" if a.kind is Kind.SKIP else "")
+            self.row_actions.append(a)
+            cells = [Text("!" if flagged else SYMBOL[a.kind], style=STYLE[a.kind])]
+            if self._with_course:
+                color = row_style or course_color(course_plan.course.id)
+                cells.append(Text(clip(short, 20), style=color))
+            cells += [
+                Text(clip(remote, 34), style=row_style),
+                Text(clip(local, 40), style=row_style),
+                Text(note, style=note_style),
+            ]
+            table.add_row(*cells)
         self._matched_rows = matched
         table.display = bool(self.row_actions)  # empty: the status says it all
         self.refresh_bindings()
+        self._sync_buttons()
         todo = self._todo()
         sem = plan.semester.title if plan.semester else "all semesters"
         lines: list[str] = []
@@ -309,6 +380,11 @@ class SyncView(View):
                 f"[yellow][b]{len(plan.unconfigured)}[/b] new course(s) not set up yet[/yellow] "
                 "[dim]- c sets them up[/dim]"
             )
+        if query:
+            lines.append(
+                f"[yellow]Filtered by “{esc(query)}”[/yellow] "
+                f"[dim]({matched} matching · Esc clears filter)[/dim]"
+            )
         if matched > self.page_size:
             lines.append(
                 f"[dim]Rows {start + 1}-{min(start + self.page_size, matched)} of {matched} "
@@ -317,7 +393,8 @@ class SyncView(View):
         extra = "".join(f"\n{line}" for line in lines)
         if todo:
             self.status(
-                f"{plan_summary_short(plan)} [dim]· {esc(sem)}[/dim]  → [b]Enter[/b] syncs{extra}"
+                f"{plan_summary_short(plan)} [dim]· {esc(sem)}[/dim]  "
+                f"→ [b]s[/b] syncs · [b]Enter[/b] details{extra}"
             )
         else:
             self.status(f"[green]✓ Everything is up to date.[/green] {esc(sem)}{extra}")
@@ -397,9 +474,17 @@ class SyncView(View):
             1 for p in self.plan.plans for a in p.actions if a.kind not in (Kind.SKIP, Kind.ERROR)
         )
 
+    def action_enter_action(self) -> None:
+        if self.running:
+            return
+        if self.used:
+            self.action_start()
+        elif getattr(self, "row_actions", []):
+            self.action_details()
+
     @on(DataTable.RowSelected)
     def _row_selected(self) -> None:
-        self.action_start()
+        self.action_enter_action()
 
     def action_ignore(self) -> None:
         """Never download the selected file (or download it again, if ignored)."""
@@ -410,14 +495,18 @@ class SyncView(View):
         action = rows[table.cursor_row]
         if action.file is None:
             return
-        with State(paths.state_db()) as state:
-            if action.file.id in state.ignored_ids():
-                state.unignore(action.file.id)
-                self.notify(f"{esc(action.file.name)} will be synced again.")
-            else:
-                state.ignore(action.file.id, action.course_id, action.file.name)
-                state.clear_failure(action.file.id)
-                self.notify(f"{esc(action.file.name)} will never be downloaded.")
+        try:
+            with State(paths.state_db()) as state:
+                if action.file.id in state.ignored_ids():
+                    state.unignore(action.file.id)
+                    self.notify(f"{esc(action.file.name)} will be synced again.")
+                else:
+                    state.ignore(action.file.id, action.course_id, action.file.name)
+                    state.clear_failure(action.file.id)
+                    self.notify(f"{esc(action.file.name)} will never be downloaded.")
+        except StateError as exc:
+            self.notify(esc(exc), severity="error")
+            return
         self.action_refresh()
 
     def action_report(self) -> None:
@@ -434,7 +523,7 @@ class SyncView(View):
             # A report helps the keyword lists; a rule of your own is yours to change.
             self.notify(
                 f"Placed by your own rule {esc(route.rule_id)}: nothing to report. "
-                "Change the rule in the config (r tests a file name).",
+                "Go back (Esc) and open Rules (r) to view or remove it.",
                 severity="warning",
             )
             return
@@ -459,7 +548,8 @@ class SyncView(View):
             and not route.by_default
         ):
             self.notify(
-                f"Already placed by your rule {esc(route.rule_id)}; change it in the config.",
+                f"Already placed by your rule {esc(route.rule_id)}; "
+                "go back (Esc) and open Rules (r) to change or remove it.",
                 severity="warning",
             )
             return
@@ -473,8 +563,8 @@ class SyncView(View):
             kinds.append(("name", f"every file named like [b]{esc(pattern)}[/b]"))
         if not kinds:
             self.notify(
-                "This file has neither a Stud.IP folder nor a number in its name;"
-                " Rules (r) can test a pattern by hand.",
+                "This file has neither a Stud.IP folder nor a number in its name; "
+                "go back (Esc) and open Rules (r) to test a pattern by hand.",
                 severity="warning",
             )
             return
@@ -499,8 +589,8 @@ class SyncView(View):
                 self.notify(f"Could not write: {esc(exc)}", severity="error")
                 return
             self.notify(
-                f"Rule [b]{esc(rule['id'])}[/b] added → {esc(target)}. Files synced before:"
-                " Reorganize (o) moves them."
+                f"Rule [b]{esc(rule['id'])}[/b] added → {esc(target)}. "
+                "To move earlier files, go back (Esc) and open Reorganize (o)."
             )
             self.action_refresh()
 
@@ -551,8 +641,11 @@ class SyncView(View):
 
     def action_toggle_skipped(self) -> None:
         self.show_skipped = not self.show_skipped
+        self.page = 0
         if self.plan:
+            used = self.used
             self.show_plan(self.plan)
+            self.used = used
 
     def after_login(self) -> None:
         self.action_refresh()
@@ -563,9 +656,16 @@ class SyncView(View):
             self.load_plan()
 
     def action_back(self) -> None:
-        if self.query_one("#plan-filter", Input).has_focus:
-            self.query_one("#plan-filter", Input).display = False
+        field = self.query_one("#plan-filter", Input)
+        if field.has_focus:
+            if field.value:
+                field.value = ""
+            field.display = False
             self.query_one(DataTable).focus()
+            return
+        if field.value and not self.running:
+            field.value = ""
+            field.display = False
             return
         if self.running:
             self.cancel = True
@@ -596,18 +696,20 @@ class SyncView(View):
         self.running = True
         self.used = True
         self.cancel = False
-        self.app.call_from_thread(self._prepare_run, self._todo())
+        self.date_changes = []
+        self._call(self._prepare_run, self._todo())
 
         def progress(action: Action) -> None:
-            self.app.call_from_thread(self._log_action, action)
+            self._call(self._log_action, action)
             if self.cancel:
                 raise KeyboardInterrupt
 
         def failed(action: Action, message: str) -> None:
-            self.app.call_from_thread(self._log_failed, action, message)
+            self._call(self._log_failed, action, message)
             if self.cancel:  # Esc works even when every file fails (network down)
                 raise KeyboardInterrupt
 
+        result = None
         try:
             with self.client() as client, State(paths.state_db()) as state:
                 result = execute_plan(
@@ -617,57 +719,75 @@ class SyncView(View):
                     courses = [
                         (p.course.id, p.course.name or p.course.target) for p in self.plan.plans
                     ]
-                    self.date_changes = check_dates(
-                        client, state, self.counted(courses, lambda c: f"dates of {c[1]}")
-                    )
+                    self._call(self.status, "Checking course dates…")
+                    self.date_changes = check_dates(client, state, courses)
         except KeyboardInterrupt:
-            self.app.call_from_thread(
+            self._call(
                 self.status,
                 "[yellow]Stopped.[/yellow] Finished files are recorded; "
                 "the rest follows with the next sync.",
             )
-            self.running = False
+            self._call(self.app.refresh_home, remote_changed=True)  # type: ignore[attr-defined]
             return
         except Locked:
-            self.app.call_from_thread(
+            self._call(
                 self.status,
                 "[yellow]Another sync is running right now (auto-sync?).[/yellow] "
                 "Try again in a moment.",
             )
-            self.running = False
             return
-        except ApiError as exc:
-            self.check_login(exc)
-            self.app.call_from_thread(self.status, error_text(exc))
-            self.running = False
+        except (ApiError, AuthError, StateError) as exc:
+            self.handle_worker_error(exc)
             return
-        self.running = False
-        self.app.call_from_thread(self._finish_run, result)
+        except OSError as exc:
+            self._call(self.status, f"[red]{esc(self.short_paths(str(exc)))}[/red]")
+            return
+        finally:
+            self.running = False
+            self._call(self._after_run_cleanup)
+        if result is not None:
+            self._call(self._finish_run, result)
+
+    def _after_run_cleanup(self) -> None:
+        self.query_one("#progress", ProgressBar).display = False
+        self.refresh_bindings()
+        self._sync_buttons()
 
     def _prepare_run(self, total: int) -> None:
         self.query_one(DataTable).display = False
         self.refresh_bindings()
+        self._sync_buttons()
         bar = self.query_one("#progress", ProgressBar)
         bar.display = True
         bar.update(total=total, progress=0)
-        self.query_one(RichLog).display = True
+        log = self.query_one(RichLog)
+        log.clear()
+        log.display = True
         self.status(
             f"Syncing [b]{total}[/b] change(s)…  [dim]Esc stops after the current file[/dim]"
         )
 
+    def _action_label(self, action: Action) -> str:
+        if action.dest is None:
+            return action.file.name if action.file else ""
+        course = self.cfg.courses.get(action.course_id)
+        if course is not None:
+            return rel(action.dest, self.cfg.course_dir(course))
+        return rel(action.dest, self.cfg.root)
+
     def _log_action(self, action: Action) -> None:
         self.query_one("#progress", ProgressBar).advance(1)
-        name = action.dest.name if action.dest else ""
+        name = self._action_label(action)
         self.query_one(RichLog).write(
-            f"[{STYLE[action.kind]}]{SYMBOL[action.kind]}[/] {esc(clip(name, 60))}"
+            f"[{STYLE[action.kind]}]{SYMBOL[action.kind]}[/] {esc(clip(name, 70))}"
             + ("" if action.kind is Kind.DOWNLOAD else f"  [dim]{action.kind.value}[/]")
         )
 
     def _log_failed(self, action: Action, message: str) -> None:
         self.query_one("#progress", ProgressBar).advance(1)
-        name = action.dest.name if action.dest else ""
+        name = self._action_label(action)
         self.query_one(RichLog).write(
-            f"[red]✗[/] {esc(clip(name, 60))}  [dim]{esc(clip(self.short_paths(message), 80))}[/]"
+            f"[red]✗[/] {esc(clip(name, 70))}  [dim]{esc(clip(self.short_paths(message), 80))}[/]"
         )
 
     def _finish_run(self, result) -> None:
@@ -720,16 +840,21 @@ class SyncView(View):
             log.write(line)
         for change in self.date_changes:
             log.write(f"[yellow]● date[/yellow] {esc(change.text())}")
-        with State(paths.state_db()) as state:
-            to_move = len(pending_moves(self.cfg, state))
+        try:
+            with State(paths.state_db()) as state:
+                to_move = len(pending_moves(self.cfg, state))
+        except StateError:
+            to_move = 0
         if to_move:
             log.write(reorganize_hint(to_move))
         failed = len(result.outcome.failed)
         self.status(
-            f"[green]✓ [b]Sync finished[/b][/green] - [b]{esc(new)}[/b] new  [dim]Esc: back[/dim]"
+            f"[green]✓ [b]Sync finished[/b][/green] - [b]{esc(new)}[/b] new  "
+            "[dim]Enter: reload · Esc: back[/dim]"
             if not failed
             else f"[yellow][b]Sync finished with {esc(failed)} problem(s)[/b][/yellow] - "
             "retried next time"
         )
         self.app.refresh_home(remote_changed=True)  # type: ignore[attr-defined]
         self.refresh_bindings()
+        self._sync_buttons()

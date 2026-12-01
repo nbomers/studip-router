@@ -15,7 +15,7 @@ from . import auth, paths
 from .api import ApiError, AuthFailed, StudipClient
 from .config import Config, CourseConfig
 from .executor import Outcome, execute
-from .fsutil import cleanup_stale_parts, exclusive_lock, sanitize_filename
+from .fsutil import cleanup_stale_parts, exclusive_lock, path_problem, sanitize_filename
 from .models import Course, Semester
 from .planner import Action, CoursePlan, Kind, build_router, plan_course
 from .postprocess import merge_pdfs
@@ -91,8 +91,9 @@ def upcoming_semester(client: StudipClient, current: Semester) -> Semester | Non
     if not later:
         return None
     nxt = min(later, key=lambda s: s.start)
-    days = (nxt.start - datetime.now().astimezone()).days
-    return nxt if days <= UPCOMING_DAYS else None
+    now = datetime.now().astimezone()
+    days = (nxt.start - now).days
+    return nxt if 0 <= days <= UPCOMING_DAYS else None
 
 
 def list_courses(
@@ -112,7 +113,7 @@ def list_courses(
     user = client.me()
     courses = client.courses(user["id"])
     remote_ids = {c.id for c in courses}
-    nxt = upcoming_semester(client, semester) if semester is not None else None
+    nxt = upcoming_semester(client, semester) if semester is not None and not strict else None
 
     def relevant(c: Course) -> bool:
         if semester is None or c.runs_in(semester) or (nxt and c.runs_in(nxt)):
@@ -126,19 +127,28 @@ def list_courses(
     return entries, missing
 
 
-def select_course(entries: list[CourseEntry], query: str) -> CourseEntry:
+def select_course(
+    entries: list[CourseEntry],
+    query: str,
+    *,
+    include_unconfigured: bool = False,
+) -> CourseEntry:
     q = query.casefold()
-    exact = [e for e in entries if e.course.id == query]
+    allowed = [
+        e
+        for e in entries
+        if e.status is CourseStatus.ACTIVE
+        or (include_unconfigured and e.status is CourseStatus.UNCONFIGURED)
+    ]
+    exact = [e for e in allowed if e.course.id == query]
     if exact:
         return exact[0]
     hits = [
         e
-        for e in entries
-        if e.config
-        and not e.config.exclude
-        and (
+        for e in allowed
+        if (
             q in e.course.title.casefold()
-            or q in e.config.target.casefold()
+            or (e.config is not None and q in e.config.target.casefold())
             or e.course.id.startswith(query)
         )
     ]
@@ -180,7 +190,9 @@ def build_plan(
         ]
         result.unconfigured = []
     if course_query:
-        entry = select_course(entries, course_query)
+        entry = select_course(
+            entries, course_query, include_unconfigured=not cfg.only_configured_courses
+        )
         selected = [s for s in selected if s[0].id == entry.course.id]
 
     for index, (course, course_cfg, implicit) in enumerate(selected):
@@ -303,6 +315,7 @@ def _execute_locked(
                 state.unmark_gone(plan.reappeared)
             if plan.folder_types:
                 state.set_folder_types(plan.folder_types)
+        result.merges = run_merges(cfg, state, [p.course for p in sync_plan.plans])
     except KeyboardInterrupt:
         result.interrupted = True
         state.finish_run(run_id, {"interrupted": True})
@@ -310,7 +323,6 @@ def _execute_locked(
     except ApiError as exc:  # login rejected mid-run: stop instead of failing every file
         state.finish_run(run_id, {"aborted": str(exc)})
         raise
-    result.merges = run_merges(cfg, state, [p.course for p in sync_plan.plans])
     summary = {
         "new": sum(1 for a in result.outcome.done if a.transfers),
         "adopted": sum(1 for a in result.outcome.done if a.kind is Kind.ADOPT),
@@ -330,24 +342,47 @@ def run_merges(
         if course.merge is None or course.exclude:
             continue
         course_dir = cfg.course_dir(course)
-        output = course_dir / course.merge.source / course.merge.output
+        source_dir = course_dir / course.merge.source
+        output = source_dir / course.merge.output
+        label = course.name or course.target
+        if problem := path_problem(output):
+            results.append(MergeOutcome(label, str(output), False, f"failed: {problem}"))
+            continue
+        try:
+            resolved_course = course_dir.resolve()
+            inside = source_dir.resolve().is_relative_to(
+                resolved_course
+            ) and output.resolve().is_relative_to(resolved_course)
+        except (OSError, RuntimeError) as exc:
+            results.append(MergeOutcome(label, str(output), False, f"failed: {exc}"))
+            continue
+        if not inside:
+            results.append(
+                MergeOutcome(
+                    label,
+                    str(output),
+                    False,
+                    "failed: merge target escapes the configured course folder (symlink)",
+                )
+            )
+            continue
         previous = state.generated(str(output))
         try:
             merged, sha, fingerprint = merge_pdfs(
-                course_dir / course.merge.source,
+                source_dir,
                 output,
                 previous_sha=previous[0] if previous else None,
                 previous_fingerprint=previous[1] if previous else None,
                 allow_icloud_download=force,
             )
         except Exception as exc:  # broken PDFs must not break the sync
-            results.append(MergeOutcome(course.name, str(output), False, f"failed: {exc}"))
+            results.append(MergeOutcome(label, str(output), False, f"failed: {exc}"))
             continue
         if merged.written and sha and fingerprint:
             state.set_generated(str(output), sha, fingerprint)
         results.append(
             MergeOutcome(
-                course.name or course.target,
+                label,
                 str(output),
                 merged.written,
                 merged.reason or f"{len(merged.inputs)} PDFs",

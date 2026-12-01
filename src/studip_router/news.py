@@ -6,7 +6,7 @@ import html
 import logging
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from html.parser import HTMLParser
 
 from .api import ApiError, StudipClient
@@ -87,7 +87,7 @@ def fetch_news(client: StudipClient, course_id: str, course_title: str) -> list[
                 published=_parse_dt(attrs.get("publication-start") or attrs.get("mkdate")),
             )
         )
-    result.sort(key=lambda n: n.published or datetime.min.astimezone(), reverse=True)
+    result.sort(key=lambda n: n.published or datetime.min.replace(tzinfo=UTC), reverse=True)
     return result
 
 

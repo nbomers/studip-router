@@ -5,24 +5,37 @@
 # Course folders often contain spaces ("Mathe I"): offer them escaped.
 _studip_courses() {
   local IFS=$'\n' course
-  for course in $(command studip _complete courses 2>/dev/null | cut -f1); do
+  local -a pflags=()
+  [[ -n "$2" ]] && pflags=(-p "$2")
+  for course in $(command studip _complete courses "${pflags[@]}" 2>/dev/null | cut -f1); do
     [[ "$course" == "$1"* ]] && printf '%q\n' "$course"
   done
 }
 
 _studip() {
-  local cur prev cmd
+  local cur prev cmd sub prof=""
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
   local commands="init open courses semester sync status reorganize undo history news merge doctor tui completion auth config rules schedule ignore dates pdf-password"
 
-  # the first word that is a command
+  # find profile, command and optional subcommand
   local i
   for ((i = 1; i < COMP_CWORD; i++)); do
     case "${COMP_WORDS[i]}" in
-      -p|--profile) ((i++)) ;;
+      -p|--profile)
+        ((i++))
+        prof="${COMP_WORDS[i]}" ;;
+      --profile=*)
+        prof="${COMP_WORDS[i]#--profile=}" ;;
+      -c|--config|--course|-s|--semester|-f|--folder|-l|--limit|--days|--ics|--every|--size|--mime|--date|--description|--folder-type)
+        ((i++)) ;;
       -*) ;;
-      *) cmd="${COMP_WORDS[i]}"; break ;;
+      *)
+        if [[ -z "$cmd" ]]; then
+          cmd="${COMP_WORDS[i]}"
+        elif [[ -z "$sub" ]]; then
+          sub="${COMP_WORDS[i]}"
+        fi ;;
     esac
   done
 
@@ -30,46 +43,72 @@ _studip() {
     -p|--profile)
       COMPREPLY=($(compgen -W "$(command studip _complete profiles 2>/dev/null)" -- "$cur"))
       return ;;
+    -c|--config|--ics)
+      COMPREPLY=($(compgen -f -- "$cur"))
+      return ;;
     --course)
       local IFS=$'\n'
-      COMPREPLY=($(_studip_courses "$cur"))
-      return ;;
-    --ics)
-      COMPREPLY=($(compgen -f -- "$cur"))
+      COMPREPLY=($(_studip_courses "$cur" "$prof"))
       return ;;
     -s|--semester)
       COMPREPLY=($(compgen -W "current all" -- "$cur"))
       return ;;
   esac
 
-  if [[ "$cmd" == open ]]; then
+  if [[ "$cmd" == open ]] || [[ "$cmd" == pdf-password && ( "$sub" == set || "$sub" == remove ) ]]; then
     local IFS=$'\n'
-    COMPREPLY=($(_studip_courses "$cur"))
+    COMPREPLY=($(_studip_courses "$cur" "$prof"))
     return
   fi
 
-  local words
+  local words=""
   case "$cmd" in
     "") words="$commands -p --profile --json --version" ;;
-    sync) words="--course -s --semester -n --dry-run --include-large -v --verbose -q --quiet --notify" ;;
-    reorganize) words="--course -n --dry-run -y --yes" ;;
-    undo) words="-y --yes" ;;
-    history) words="-l --limit" ;;
-    semester) words="-n --dry-run -y --yes --keep-root --read-only" ;;
+    sync) words="--course -s --semester -n --dry-run --include-large -v --verbose -q --quiet --notify -c --config -p --profile --json" ;;
+    reorganize) words="--course -n --dry-run -y --yes -c --config -p --profile --json" ;;
+    undo) words="-y --yes -p --profile --json" ;;
+    history) words="-l --limit -p --profile --json" ;;
+    semester) words="-n --dry-run -y --yes --keep-root --read-only -c --config -p --profile --json" ;;
     completion) words="zsh bash fish" ;;
-    news) words="--course --all --keep-unread" ;;
-    merge) words="--course --force" ;;
-    dates) words="--days --offline --ics" ;;
-    status) words="--offline" ;;
-    doctor) words="--offline --test-notification" ;;
-    courses) words="-s --semester" ;;
-    init) words="--force" ;;
-    auth) words="login status logout" ;;
-    config) words="path validate edit set remove-course" ;;
-    schedule) words="install uninstall status run-now" ;;
-    ignore) words="add list remove" ;;
-    pdf-password) words="set list remove" ;;
-    rules) words="list test suggest" ;;
+    news) words="--course --all --keep-unread -c --config -p --profile --json" ;;
+    merge) words="--course --force -c --config -p --profile --json" ;;
+    dates) words="--days --offline --ics -c --config -p --profile --json" ;;
+    status) words="--offline -c --config -p --profile --json" ;;
+    doctor) words="--offline --test-notification -p --profile --json" ;;
+    courses) words="-s --semester -c --config -p --profile --json" ;;
+    init) words="--force -c --config -p --profile" ;;
+    auth)
+      if [[ -z "$sub" ]]; then words="login status logout"
+      else words="-c --config -p --profile --json"; fi ;;
+    config)
+      case "$sub" in
+        "") words="path validate edit set remove-course" ;;
+        remove-course) words="-y --yes -c --config -p --profile --json" ;;
+        validate|edit|set) words="-c --config -p --profile --json" ;;
+        *) words="-p --profile --json" ;;
+      esac ;;
+    schedule)
+      case "$sub" in
+        "") words="install uninstall status run-now" ;;
+        install) words="--every -y --yes -p --profile" ;;
+        *) words="-p --profile --json" ;;
+      esac ;;
+    ignore)
+      case "$sub" in
+        "") words="add list remove" ;;
+        add) words="-c --config -p --profile --json" ;;
+        *) words="-p --profile --json" ;;
+      esac ;;
+    pdf-password)
+      if [[ -z "$sub" ]]; then words="set list remove"
+      else words="-c --config -p --profile --json"; fi ;;
+    rules)
+      case "$sub" in
+        "") words="list test suggest" ;;
+        list) words="-c --config -p --profile --json" ;;
+        test) words="-f --folder --size --mime --date --description --folder-type -c --config -p --profile --json" ;;
+        suggest) words="--course --write -y --yes -c --config -p --profile --json" ;;
+      esac ;;
   esac
   COMPREPLY=($(compgen -W "$words" -- "$cur"))
 }

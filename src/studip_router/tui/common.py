@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 from typing import ClassVar
 
@@ -14,14 +17,42 @@ from textual.widgets import (
     Static,
 )
 
-from .. import paths
+from .. import auth, paths
 from ..api import ApiError, AuthFailed, StudipClient
 from ..config import Config
 from ..planner import Action, Kind
 from ..report import esc, summarize
+from ..state import StateError
 from ..sync import (
     SyncPlan,
 )
+
+
+def backup_name(cfg: Config) -> str:
+    """Actual backup filename next to the active profile's config."""
+    return f"{cfg.path.name}.bak"
+
+
+def open_path(path: Path, *, reveal: bool = False) -> str | None:
+    """Open ``path`` (or reveal it in its parent folder) without corrupting the TUI.
+
+    Returns an error message if opening failed, or None on success.
+    """
+    if not path.exists():
+        return "The file or folder is no longer there (moved or deleted)."
+    if sys.platform == "darwin":
+        cmd = ["open", "-R", str(path)] if reveal else ["open", str(path)]
+    else:
+        opener = shutil.which("xdg-open")
+        if opener is None:
+            return f"No file opener found (xdg-open missing). Path: {path}"
+        target = path.parent if (reveal and path.is_file()) else path
+        cmd = [opener, str(target)]
+    try:
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as exc:
+        return f"Could not open {path.name}: {exc}"
+    return None
 
 
 def clip(text: str, width: int) -> str:
@@ -139,13 +170,23 @@ class View(Screen):
     def idle(self) -> None:
         self._call(self._idle)
 
-    def _call(self, fn, *args) -> None:
+    def _call(self, fn, *args, **kwargs) -> None:
+        import contextlib
         import threading
 
         if threading.current_thread() is threading.main_thread():
-            fn(*args)
+            if self.is_mounted:
+                fn(*args, **kwargs)
         else:
-            self.app.call_from_thread(fn, *args)
+            loop = getattr(self.app, "_loop", None)
+            if not self.app.is_running or loop is None or loop.is_closed():
+                return
+            with contextlib.suppress(RuntimeError):
+                self.app.call_from_thread(self._safe_ui, fn, args, kwargs)
+
+    def _safe_ui(self, fn, args: tuple, kwargs: dict) -> None:
+        if self.is_mounted:
+            fn(*args, **kwargs)
 
     def _busy(self, done: int | None, total: int | None, text: str) -> None:
         bar = self.query_one("#busy", ProgressBar)
@@ -182,11 +223,15 @@ class View(Screen):
     def client(self, **options: float) -> StudipClient:
         return self.app.make_client(**options)  # type: ignore[attr-defined]
 
-    def check_login(self, exc: ApiError) -> None:
-        """From a worker: a rejected login pauses auto-sync and asks for the password,
-        so neither the UI nor the background job keeps trying a wrong one."""
+    def check_login(self, exc: Exception) -> None:
+        """From a worker: a rejected or missing login prompts for the password."""
         if isinstance(exc, AuthFailed):
-            self.app.call_from_thread(self._login_rejected)
+            self._call(self._login_rejected)
+        elif isinstance(exc, auth.AuthError):
+            self._call(self._login_needed, str(exc))
+
+    def _login_needed(self, reason: str) -> None:
+        self.app.ask_password(self.after_login, reason)  # type: ignore[attr-defined]
 
     def _login_rejected(self) -> None:
         pause = paths.auth_pause_file()
@@ -199,9 +244,29 @@ class View(Screen):
     def after_login(self) -> None:
         """Runs after a successful login following a rejected one."""
 
+    def _show_worker_error(self, message: str) -> None:
+        if self.query("#status"):
+            self.status(message)
+        else:
+            self.notify(message, severity="error")
+
+    def handle_worker_error(self, exc: Exception) -> str:
+        """Handle expected worker exceptions cleanly without crashing the app."""
+        self.idle()
+        if isinstance(exc, (ApiError, auth.AuthError)):
+            self.check_login(exc)
+        if isinstance(exc, (StateError, auth.AuthError)):
+            msg = f"[red]✗ {esc(exc)}[/red]"
+        else:
+            msg = error_text(exc)
+        self._call(self._show_worker_error, msg)
+        return msg
+
     def action_cursor(self, direction: str) -> None:
         focused = self.focused
-        method = getattr(focused, f"action_cursor_{direction}", None)
+        method = getattr(focused, f"action_cursor_{direction}", None) or getattr(
+            focused, f"action_scroll_{direction}", None
+        )
         if method:
             method()
 
@@ -211,8 +276,10 @@ class View(Screen):
             found.first(Static).update(text)
 
 
-def plan_summary(plan: SyncPlan) -> str:
-    """Confirm dialog text (markup): "[b]3 new[/b] · [b]1[/b] to the default folder"."""
+def plan_summary(plan: SyncPlan, *, limit: int = 15) -> str:
+    """Confirm dialog text (markup): headline plus the concrete files to sync."""
+    from ..report import STYLE, SYMBOL
+
     counts = summarize(plan)
     parts = []
     for key, label in (
@@ -231,7 +298,45 @@ def plan_summary(plan: SyncPlan) -> str:
     skipped = sum(skipped_reasons(plan).values())
     if skipped:
         parts.append(f"[dim]{skipped} not downloaded[/dim]")
-    return " · ".join(parts) or "nothing to do"
+    headline = " · ".join(parts) or "nothing to do"
+
+    items: list[tuple[int, str, str, Action]] = []
+    courses_with_changes: set[str] = set()
+    for course_plan in plan.plans:
+        short_course = Path(course_plan.course.target).name or course_plan.course.name
+        for a in course_plan.actions:
+            if a.kind in (Kind.SKIP, Kind.ERROR, Kind.MKDIR):
+                continue
+            courses_with_changes.add(course_plan.course.id)
+            priority = 0 if is_default_routed(a) else (1 if a.transfers else 2)
+            local = (
+                rel(a.dest, course_plan.course_dir) if a.dest else (a.file.name if a.file else "")
+            )
+            items.append((priority, short_course, local, a))
+    if not items:
+        return headline
+    items.sort(key=lambda item: item[0])
+    multi_course = len(courses_with_changes) > 1
+    tag_map = {
+        Kind.NEW_VERSION: "[dim](new version)[/dim]",
+        Kind.OVERWRITE: "[dim](updated)[/dim]",
+        Kind.MOVE: "[dim](renamed)[/dim]",
+        Kind.ADOPT: "[dim](already on disk)[/dim]",
+        Kind.REFRESH: "[dim](metadata)[/dim]",
+        Kind.UNZIP: "[dim](unzip)[/dim]",
+    }
+    lines = [headline, ""]
+    for _, short_course, local, a in items[:limit]:
+        flagged = is_default_routed(a)
+        sym = "[yellow]![/]" if flagged else f"[{STYLE[a.kind]}]{SYMBOL[a.kind]}[/]"
+        course_prefix = f"[b]{esc(clip(short_course, 22))}[/] · " if multi_course else ""
+        tag = "[yellow](default folder)[/yellow]" if flagged else tag_map.get(a.kind, "")
+        suffix = f"  {tag}" if tag else ""
+        lines.append(f"  {sym} {course_prefix}{esc(clip(local, 48))}{suffix}")
+    more = len(items) - limit
+    if more > 0:
+        lines.append(f"  [dim]… and {more} more (choose No to browse the full list)[/dim]")
+    return "\n".join(lines)
 
 
 def plan_summary_short(plan: SyncPlan) -> str:

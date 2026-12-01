@@ -235,7 +235,7 @@ async def test_semester_view_applies_the_change(
         assert new_id in view.choices.skip
         await pilot.press("space")  # and add it again
         assert view.choices.add == {new_id: "Analysis II"}
-        await pilot.press("enter")
+        await pilot.press("s")
         await _wait(pilot, lambda: isinstance(app.screen, ConfirmScreen))
         await pilot.press("y")
         await _wait(pilot, lambda: view.done)

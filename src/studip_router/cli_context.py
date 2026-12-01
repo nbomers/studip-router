@@ -62,7 +62,6 @@ err = Console(stderr=True, highlight=False)
 
 class _Opts:
     json = False
-    quiet = False
 
 
 OPTS = _Opts()

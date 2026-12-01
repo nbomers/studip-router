@@ -15,6 +15,7 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import (
+    Button,
     DataTable,
     Footer,
     OptionList,
@@ -22,23 +23,41 @@ from textual.widgets import (
     Static,
 )
 from textual.widgets.option_list import Option
+from textual.worker import get_current_worker
 
 from .. import paths
 from ..api import ApiError
+from ..auth import AuthError
 from ..dates import check_dates, upcoming_exams
 from ..news import News, fetch_news, unread
 from ..report import esc
-from ..state import State
-from .common import DOCUMENTS, RUNNABLE, View, clip, plural, rel
+from ..state import FileRecord, State, StateError
+from .common import DOCUMENTS, RUNNABLE, View, clip, open_path, plural, rel
 from .widgets import (
     ConfirmScreen,
     course_color,
 )
 
 
+def _exam_countdown(start: datetime, now: datetime) -> str:
+    local_start = start.astimezone()
+    if local_start <= now:
+        return "[yellow]in progress[/yellow]"
+    days = (local_start.date() - now.date()).days
+    if days <= 0:
+        return "[b]today[/b]"
+    if days == 1:
+        return "[b]tomorrow[/b]"
+    return f"in [b]{days}[/b] days"
+
+
 class HistoryView(View):
     TITLE = "What's new"
-    HINT = "Enter open · f show in folder · Space preview"
+    HINT = (
+        "Enter open · f show in folder · Space preview · i never download"
+        if sys.platform == "darwin"
+        else "Enter open · f show in folder · i never download"
+    )
     BINDINGS: ClassVar = [
         *View.BINDINGS,
         Binding("f", "reveal", "Show in folder"),
@@ -49,21 +68,62 @@ class HistoryView(View):
         Binding("i", "ignore", "Never download"),
     ]
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._records: dict[str, FileRecord] = {}
+        self._ignored: set[str] = set()
+
     def compose(self) -> ComposeResult:
         yield from self.compose_header()
         yield Static(id="status", classes="status")
+        with Horizontal(classes="action-bar"):
+            yield Button("Open (Enter)", variant="primary", id="btn-open")
+            yield Button("Show in folder (f)", id="btn-reveal")
+            if sys.platform == "darwin":
+                yield Button("Preview (Space)", id="btn-preview")
+            yield Button("Never download (i)", id="btn-ignore")
         yield DataTable(id="history", cursor_type="row", zebra_stripes=True)
         yield Footer()
 
     def on_mount(self) -> None:
         table = self.query_one(DataTable)
         table.add_columns("When", "Course", "File", "In")
-        with State(paths.state_db()) as state:
-            records = state.recent_files(300)
+        table.focus()
+        self._load_rows()
+
+    @on(Button.Pressed, "#btn-open")
+    def _btn_open(self) -> None:
+        self.action_open()
+
+    @on(Button.Pressed, "#btn-reveal")
+    def _btn_reveal(self) -> None:
+        self.action_reveal()
+
+    @on(Button.Pressed, "#btn-preview")
+    def _btn_preview(self) -> None:
+        self.action_preview()
+
+    @on(Button.Pressed, "#btn-ignore")
+    def _btn_ignore(self) -> None:
+        self.action_ignore()
+
+    def _load_rows(self) -> None:
+        table = self.query_one(DataTable)
+        cursor = table.cursor_row
+        table.clear()
+        self._records = {}
+        try:
+            with State(paths.state_db()) as state:
+                records = state.recent_files(300)
+                self._ignored = state.ignored_ids()
+        except StateError as exc:
+            self.status(f"[red]{esc(exc)}[/red]")
+            return
         courses = {c.id: c for c in self.cfg.courses.values()}
         today = datetime.now().astimezone().date()
         week = 0
         for r in records:
+            self._records[r.file_id] = r
             p = Path(r.local_path)
             try:
                 synced = datetime.fromisoformat(r.synced_at).astimezone()
@@ -88,39 +148,54 @@ class HistoryView(View):
             )
             if inside == ".":
                 inside = ""
+            ignored = r.file_id in self._ignored
+            file_label = f"{clip(p.name, 42)} (ignored)" if ignored else clip(p.name, 48)
             table.add_row(
                 Text(when, style="bold" if when.startswith("today") else "dim"),
                 Text(clip(name, 26), style=f"bold {course_color(r.course_id)}"),
-                Text(clip(p.name, 48)),
+                Text(file_label, style="dim" if ignored else ""),
                 Text(clip(inside, 28), style="dim"),
-                key=r.local_path,
+                key=r.file_id,
             )
         if not records:
             table.add_row("", "", "Nothing synced yet.", "")
+        elif cursor < len(records):
+            table.move_cursor(row=cursor)
         self.status(
             f"{plural(week, 'file')} in the last 7 days [dim]· newest first[/dim]"
             if records
             else "Nothing synced yet - press s on the home screen."
         )
 
-    def _selected(self) -> Path | None:
+    def _selected_record(self) -> FileRecord | None:
         table = self.query_one(DataTable)
         if table.row_count == 0:
             return None
         key = table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
-        return Path(key) if key else None
+        return self._records.get(key) if key else None
+
+    def _selected(self) -> Path | None:
+        record = self._selected_record()
+        return Path(record.local_path) if record is not None else None
 
     def action_ignore(self) -> None:
-        """Keep the local file but never download it again (also not after deleting it)."""
-        path = self._selected()
-        if path is None:
+        """Keep the local file but never download it again (toggles if already ignored)."""
+        record = self._selected_record()
+        if record is None:
             return
-        with State(paths.state_db()) as state:
-            record = next((r for r in state.all() if r.local_path == str(path)), None)
-            if record is None:
-                return
-            state.ignore(record.file_id, record.course_id, record.remote_name)
-        self.notify(f"{esc(path.name)}: never downloaded again, even if you delete it.")
+        name = Path(record.local_path).name
+        try:
+            with State(paths.state_db()) as state:
+                if record.file_id in state.ignored_ids():
+                    state.unignore(record.file_id)
+                    self.notify(f"{esc(name)} will be synced again.")
+                else:
+                    state.ignore(record.file_id, record.course_id, record.remote_name)
+                    self.notify(f"{esc(name)}: never downloaded again, even if you delete it.")
+        except StateError as exc:
+            self.notify(esc(exc), severity="error")
+            return
+        self._load_rows()
 
     def _run(self, *args: str) -> None:
         path = self._selected()
@@ -136,78 +211,118 @@ class HistoryView(View):
         except OSError as exc:
             self.notify(f"Could not open the file: {esc(exc)}", severity="error")
 
-    @on(DataTable.RowSelected)
-    def action_open(self) -> None:
+    def _guarded_open(self, *args: str) -> None:
         path = self._selected()
-        if path is not None and path.suffix.lower() in RUNNABLE:
+        if path is None:
+            return
+        if path.suffix.lower() in RUNNABLE:
             # Downloads carry no quarantine flag: opening could run a program
             # uploaded to Stud.IP without any warning. Show it in the folder instead.
             self.notify(
-                f"{esc(path.name)} is a program or script - not opened. Press r to show it.",
+                f"{esc(path.name)} is a program or script - not opened. Press f to show it.",
                 severity="warning",
             )
             return
-        if path is not None and path.suffix.lower() not in DOCUMENTS:
+        if path.suffix.lower() not in DOCUMENTS:
             self.app.push_screen(
                 ConfirmScreen(
                     f"Open {esc(path.name)} with its default application?",
                     "This type is not a supported document. Its application may run code. "
                     "Only open it if you trust the file. You can reveal it in its folder instead.",
                 ),
-                lambda ok: (
-                    self._run("open" if sys.platform == "darwin" else "xdg-open") if ok else None
-                ),
+                lambda ok: self._run(*args) if ok else None,
             )
             return
-        self._run("open" if sys.platform == "darwin" else "xdg-open")
+        self._run(*args)
+
+    @on(DataTable.RowSelected)
+    def action_open(self) -> None:
+        self._guarded_open("open" if sys.platform == "darwin" else "xdg-open")
 
     def action_reveal(self) -> None:
-        if sys.platform == "darwin":
-            self._run("open", "-R")
-        elif (p := self._selected()) is not None:
-            subprocess.Popen(["xdg-open", str(p.parent)])
+        path = self._selected()
+        if path is None:
+            return
+        if not path.exists() and not path.parent.exists():
+            self.notify("The file is no longer there (moved or deleted).", severity="warning")
+            return
+        if problem := open_path(path if path.exists() else path.parent, reveal=path.exists()):
+            self.notify(esc(problem), severity="error")
 
     def action_preview(self) -> None:
         if sys.platform == "darwin":
-            self._run("qlmanage", "-p")
+            self._guarded_open("qlmanage", "-p")
         else:
             self.action_open()
 
 
 class DatesView(View):
     TITLE = "Dates"
-    HINT = "changed dates and upcoming exams"
+    HINT = "changed dates and upcoming exams · Ctrl+R refreshes"
+    BINDINGS: ClassVar = [
+        *View.BINDINGS,
+        Binding("ctrl+r", "refresh", "Refresh", show=False),
+    ]
 
     def compose(self) -> ComposeResult:
         yield from self.compose_header()
+        with Horizontal(classes="action-bar"):
+            yield Button("Refresh", id="btn-refresh")
         yield RichLog(id="dates-log", markup=True, wrap=True)
         yield Footer()
 
     def on_mount(self) -> None:
         self.load()
 
+    @on(Button.Pressed, "#btn-refresh")
+    def _btn_refresh(self) -> None:
+        self.action_refresh()
+
+    def after_login(self) -> None:
+        self.action_refresh()
+
+    def action_refresh(self) -> None:
+        self.query_one(RichLog).clear()
+        self.load()
+
+    def _show_lines(self, lines: list[str]) -> None:
+        log = self.query_one(RichLog)
+        log.clear()
+        for line in lines:
+            log.write(line)
+
     @work(thread=True, exclusive=True)
     def load(self) -> None:
-        log = self.query_one(RichLog)
         now = datetime.now().astimezone()
         courses = [(c.id, c.name or c.target) for c in self.cfg.courses.values() if not c.exclude]
-        with State(paths.state_db()) as state:
-            try:
-                with self.client() as client:
-                    check_dates(client, state, self.counted(courses, lambda c: c[1]), now)
-            except ApiError as exc:
-                self.idle()
-                self.check_login(exc)
-                self.app.call_from_thread(
-                    log.write, f"[red]{esc(exc)}[/red] [dim](showing saved dates)[/dim]"
-                )
-            changes = [
-                r
-                for r in state.date_changes_since(now - timedelta(days=14))
-                if datetime.fromisoformat(r["start"]) >= now
-            ]
-            exams = upcoming_exams(state, now)
-        lines = [f"[b]Changed dates[/b] ({len(changes)}) [dim]last 14 days[/dim]"]
+        active_ids = {cid for cid, _ in courses}
+        header_lines: list[str] = []
+        try:
+            with State(paths.state_db()) as state:
+                try:
+                    with self.client() as client:
+                        check_dates(client, state, self.counted(courses, lambda c: c[1]), now)
+                except (ApiError, AuthError) as exc:
+                    self.check_login(exc)
+                    header_lines.append(f"[red]{esc(exc)}[/red] [dim](showing saved dates)[/dim]")
+                changes = []
+                for r in state.date_changes_since(now - timedelta(days=14)):
+                    if r["course_id"] not in active_ids:
+                        continue
+                    try:
+                        start_dt = datetime.fromisoformat(r["start"]).astimezone()
+                    except ValueError:
+                        continue
+                    if start_dt >= now:
+                        changes.append(r)
+                exams = upcoming_exams(state, now, course_ids=active_ids)
+        except StateError as exc:
+            self.handle_worker_error(exc)
+            return
+        finally:
+            self.idle()
+        lines = list(header_lines)
+        lines.append(f"[b]Changed dates[/b] ({len(changes)}) [dim]last 14 days[/dim]")
         lines += [f"  [yellow]●[/yellow] {esc(clip(r['text'], 100))}" for r in changes] or [
             "  [dim]none[/dim]"
         ]
@@ -215,22 +330,22 @@ class DatesView(View):
         lines += [
             f"  [b]{esc(d.when())}[/b]  [{course_color(d.course_id)}]{esc(clip(d.course, 40))}[/]"
             + (f" [dim]· {esc(clip(d.location, 30))}[/dim]" if d.location else "")
-            + f"  in [b]{esc((d.start.date() - now.date()).days)}[/b] days"
+            + f"  {_exam_countdown(d.start, now)}"
             + ("  [red][b]cancelled[/b][/red]" if d.cancelled else "")
             for d in exams
         ] or ["  [dim]none in Stud.IP yet[/dim]"]
-        for line in lines:
-            self.app.call_from_thread(log.write, line)
+        self._call(self._show_lines, lines)
 
 
 class NewsView(View):
     TITLE = "Announcements"
-    HINT = "a show read ones too · x mark all read"
+    HINT = "a show read ones too · x mark all read · v list / text"
     BINDINGS: ClassVar = [
         *View.BINDINGS,
         Binding("a", "toggle_all", "Show all"),
         Binding("x", "read_all", "All read"),
         Binding("v", "pane", "List / text"),
+        Binding("ctrl+r", "refresh", "Refresh", show=False),
     ]
 
     def __init__(self) -> None:
@@ -243,6 +358,11 @@ class NewsView(View):
 
     def compose(self) -> ComposeResult:
         yield from self.compose_header()
+        with Horizontal(classes="action-bar"):
+            yield Button("Show all (a)", id="btn-all")
+            yield Button("Mark all read (x)", id="btn-read-all")
+            yield Button("List / text (v)", id="btn-pane")
+            yield Button("Refresh", id="btn-refresh")
         with Horizontal():
             yield OptionList(id="news-list")
             with VerticalScroll(id="news-body"):
@@ -253,6 +373,28 @@ class NewsView(View):
         self._body_open = False
         self._layout_news()
         self.query_one(OptionList).focus()
+        self.load()
+
+    @on(Button.Pressed, "#btn-all")
+    def _btn_all(self) -> None:
+        self.action_toggle_all()
+
+    @on(Button.Pressed, "#btn-read-all")
+    def _btn_read_all(self) -> None:
+        self.action_read_all()
+
+    @on(Button.Pressed, "#btn-pane")
+    def _btn_pane(self) -> None:
+        self.action_pane()
+
+    @on(Button.Pressed, "#btn-refresh")
+    def _btn_refresh(self) -> None:
+        self.action_refresh()
+
+    def after_login(self) -> None:
+        self.action_refresh()
+
+    def action_refresh(self) -> None:
         self.load()
 
     def on_resize(self) -> None:
@@ -269,28 +411,38 @@ class NewsView(View):
         self._layout_news()
         self.query_one("#news-body" if self._body_open else "#news-list").focus()
 
+    def _set_news_text(self, text: str) -> None:
+        self.query_one("#news-text", Static).update(text)
+
     @work(thread=True, exclusive=True)
     def load(self) -> None:
+        worker = get_current_worker()
         items: list[News] = []
         try:
             with self.client() as client:
                 active = [c for c in self.cfg.courses.values() if not c.exclude]
                 for c in self.counted(active, lambda c: c.name or c.target):
+                    if worker.is_cancelled:
+                        return
                     items += fetch_news(client, c.id, c.name or c.target)
-        except ApiError as exc:
-            self.idle()
+            with State(paths.state_db()) as state:
+                shown = items if self.show_all else unread(state, items)
+        except (ApiError, AuthError, StateError) as exc:
             self.check_login(exc)
-            self.app.call_from_thread(
-                self.query_one("#news-text", Static).update, f"[red]{esc(exc)}[/red]"
-            )
+            self._call(self._set_news_text, f"[red]{esc(exc)}[/red]")
             return
-        with State(paths.state_db()) as state:
-            shown = items if self.show_all else unread(state, items)
-        self.app.call_from_thread(self.fill, shown)
+        finally:
+            self.idle()
+        if not worker.is_cancelled:
+            self._call(self.fill, shown)
 
     def fill(self, items: list[News]) -> None:
         self.items = items
         self.current = None  # a new list: nothing shown yet
+        self.moved = False
+        self.query_one("#btn-all", Button).label = (
+            "Unread only (a)" if self.show_all else "Show all (a)"
+        )
         options = self.query_one(OptionList)
         options.clear_options()
         for n in items:
@@ -302,7 +454,7 @@ class NewsView(View):
                     f"{esc(clip(n.title, 40))}"
                 )
             )
-        self.query_one("#news-text", Static).update(
+        self._set_news_text(
             "[green]✓ No unread announcements.[/green] [dim]a shows the read ones[/dim]"
             if not items
             else ""
@@ -316,7 +468,7 @@ class NewsView(View):
             return
         n = self.items[event.option_index]
         when = n.published.strftime("%d.%m.%Y %H:%M") if n.published else ""
-        self.query_one("#news-text", Static).update(
+        self._set_news_text(
             f"[b]{esc(n.title)}[/b]\n[dim]{esc(n.course)} · {esc(when)}[/dim]\n\n{esc(n.text)}"
         )
         # Read = looked at and moved on (or Enter): the one shown when the screen
@@ -329,13 +481,20 @@ class NewsView(View):
     @on(OptionList.OptionSelected)
     def read(self, event: OptionList.OptionSelected) -> None:
         self._mark(event.option_index)
+        if self.size.width < 70:
+            self._body_open = True
+            self._layout_news()
+            self.query_one("#news-body").focus()
 
     def _mark(self, index: int) -> None:
         if index >= len(self.items):
             return
         n = self.items[index]
-        with State(paths.state_db()) as state:
-            state.mark_news_seen([(n.id, n.course_id)])
+        try:
+            with State(paths.state_db()) as state:
+                state.mark_news_seen([(n.id, n.course_id)])
+        except StateError:
+            return
         # The home screen recounts once, on leaving: not a full fetch per cursor move.
         self.marked = True
 
@@ -349,8 +508,12 @@ class NewsView(View):
     def action_read_all(self) -> None:
         if not self.items:
             return
-        with State(paths.state_db()) as state:
-            state.mark_news_seen([(n.id, n.course_id) for n in self.items])
+        try:
+            with State(paths.state_db()) as state:
+                state.mark_news_seen([(n.id, n.course_id) for n in self.items])
+        except StateError as exc:
+            self.notify(esc(exc), severity="error")
+            return
         self.marked = True
         self.notify(f"{len(self.items)} announcement(s) marked as read.")
         if not self.show_all:

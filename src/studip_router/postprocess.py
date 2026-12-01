@@ -72,7 +72,7 @@ def extract_zip(zip_path: Path) -> Path | None:
                 raise PostprocessError(f"{zip_path.name}: folders nested too deeply")
             for entry in entries:
                 _safe_member_path(member_name(entry))
-            members = [m for m in entries if not m.is_dir()]
+            members = [m for m in entries if not m.is_dir() and not member_name(m).endswith("\\")]
             if sum(m.file_size for m in members) > MAX_UNZIPPED_BYTES:
                 raise PostprocessError(f"{zip_path.name}: archive too large when extracted")
             for member in members:
@@ -235,8 +235,18 @@ def _natural_key(name: str) -> list[object]:
 def merge_inputs(source: Path, output_name: str) -> list[Path]:
     """PDFs in ``source``, natural order, only the newest ``_vN`` of each."""
     newest: dict[str, tuple[int, Path]] = {}
-    for entry in source.iterdir() if source.is_dir() else ():
-        if not entry.is_file() or entry.suffix.lower() != ".pdf" or is_ignored(entry.name):
+    entries = (
+        sorted(source.iterdir(), key=lambda p: nfc(p.name).casefold()) if source.is_dir() else []
+    )
+    for raw in entries:
+        name = raw.name
+        if name.startswith(".") and name.endswith(".icloud") and len(name) > 8:
+            entry = source / name[1:-7]
+        else:
+            if not raw.is_file() or is_ignored(name):
+                continue
+            entry = raw
+        if entry.suffix.lower() != ".pdf":
             continue
         if nfc(entry.name).casefold() == nfc(output_name).casefold():
             continue
@@ -252,8 +262,17 @@ def merge_inputs(source: Path, output_name: str) -> list[Path]:
 def inputs_fingerprint(inputs: list[Path]) -> str:
     digest = hashlib.sha256()
     for p in inputs:
-        st = p.stat()
-        digest.update(f"{nfc(p.name)}\0{st.st_size}\0{int(st.st_mtime)}\n".encode())
+        try:
+            st = p.stat()
+            size, mtime = st.st_size, int(st.st_mtime)
+        except OSError:
+            placeholder = p.parent / f".{p.name}.icloud"
+            try:
+                pst = placeholder.stat()
+                size, mtime = -1, int(pst.st_mtime)
+            except OSError:
+                size, mtime = -1, 0
+        digest.update(f"{nfc(p.name)}\0{size}\0{mtime}\n".encode())
     return digest.hexdigest()
 
 
