@@ -20,10 +20,17 @@ _PROFILE_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 _profile: str | None = None
 
 
+def _validate_profile(name: str, source: str) -> None:
+    if not _PROFILE_RE.match(name):
+        raise ValueError(f"{source} may contain letters, digits, '-' and '_' only")
+    if name.casefold() == "default":
+        raise ValueError(f"{source} cannot be 'default' (reserved for the unnamed default profile)")
+
+
 def set_profile(name: str | None) -> None:
     global _profile
-    if name is not None and not _PROFILE_RE.match(name):
-        raise ValueError("profile names may contain letters, digits, '-' and '_' only")
+    if name is not None:
+        _validate_profile(name, "profile names")
     _profile = name or None
 
 
@@ -31,8 +38,8 @@ def profile() -> str | None:
     if _profile:
         return _profile
     name = os.environ.get("STUDIP_ROUTER_PROFILE") or None
-    if name is not None and not _PROFILE_RE.match(name):
-        raise ValueError("STUDIP_ROUTER_PROFILE may contain letters, digits, '-' and '_' only")
+    if name is not None:
+        _validate_profile(name, "STUDIP_ROUTER_PROFILE")
     return name
 
 
@@ -44,11 +51,16 @@ def config_dir() -> Path:
     return Path(base).expanduser() / APP_NAME
 
 
-def config_file() -> Path:
+def config_file_for(name: str | None = None) -> Path:
+    """Config path for an explicit profile (or the active profile when ``name`` is None)."""
     if env := os.environ.get("STUDIP_ROUTER_CONFIG"):
         return Path(env).expanduser()
-    name = profile()
-    return config_dir() / ("config.toml" if not name else f"profiles/{name}.toml")
+    resolved = name if name is not None else profile()
+    return config_dir() / ("config.toml" if not resolved else f"profiles/{resolved}.toml")
+
+
+def config_file() -> Path:
+    return config_file_for(None)
 
 
 def list_profiles() -> list[str]:

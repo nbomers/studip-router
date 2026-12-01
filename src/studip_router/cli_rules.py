@@ -89,24 +89,67 @@ def rules_test(
     folder: Annotated[str, typer.Option("--folder", "-f", help="Stud.IP folder path.")] = "",
     size_mb: Annotated[float, typer.Option("--size", help="File size in MB.")] = 0.1,
     mime: Annotated[
-        str, typer.Option("--mime", help="MIME type to test with (adds a missing extension).")
-    ] = "application/octet-stream",
+        str | None,
+        typer.Option("--mime", help="MIME type (default: guessed from the file name)."),
+    ] = None,
+    changed: Annotated[
+        str | None,
+        typer.Option("--date", help="Change date (ISO, e.g. 2026-10-01; default: today)."),
+    ] = None,
+    description: Annotated[
+        str, typer.Option("--description", help="File description on Stud.IP.")
+    ] = "",
+    folder_type: Annotated[
+        str, typer.Option("--folder-type", help="Stud.IP folder type, e.g. HomeworkFolder.")
+    ] = "",
     config: ConfigOpt = None,
 ) -> None:
     """Show which rule a file would match and where it would end up (no download)."""
+    import math
+    import mimetypes
+
+    from .planner import exclusion_detail, exclusion_reason
+
+    if not math.isfinite(size_mb) or size_mb < 0:
+        raise fail("--size must be a finite, non-negative number", 2)
+    try:
+        chdate = datetime.fromisoformat(changed) if changed else datetime.now().astimezone()
+        if chdate.tzinfo is None:
+            chdate = chdate.astimezone()
+    except ValueError as exc:
+        raise fail(f"invalid --date {changed!r}: {exc}", 2) from None
     cfg = load_config(config)
     c = find_course(cfg, course)
+    resolved_mime = mime or mimetypes.guess_type(filename)[0] or "application/octet-stream"
     file = RemoteFile(
         id="test",
         course_id=c.id,
         name=filename,
         folder_path=folder,
         size=int(size_mb * 1024 * 1024),
-        chdate=datetime.now().astimezone(),
-        mime_type=mime,
-        description="",
+        chdate=chdate,
+        mime_type=resolved_mime,
+        description=description,
         downloadable=True,
+        folder_type=folder_type,
     )
+    excludes = cfg.course_exclude(c)
+    if excluded := exclusion_reason(file, excludes):
+        detail = exclusion_detail(file, excludes)
+        data = {
+            "rule": None,
+            "skip": True,
+            "excluded": excluded.value,
+            "detail": detail or None,
+            "target": None,
+            "unzip": False,
+        }
+        if OPTS.json:
+            emit_json(data)
+        else:
+            extra = f" ({detail})" if detail else ""
+            console.print(f"[dim]Excluded ({esc(excluded.value)}{esc(extra)})[/dim]")
+        return
     try:
         route = build_router(cfg, c)(file)
     except RenameError as exc:
@@ -138,7 +181,11 @@ def rules_suggest(
     config: ConfigOpt = None,
 ) -> None:
     """Suggest rules from Stud.IP folder names and your existing subfolders."""
+    from .config import ConfigError
+
     cfg = load_config(config)
+    if OPTS.json and write and not yes:
+        raise fail("with --json --write, add --yes to write without prompting", 2)
     targets = (
         [find_course(cfg, course)] if course else [c for c in cfg.courses.values() if not c.exclude]
     )
@@ -173,22 +220,31 @@ def rules_suggest(
                 rule_block(c.id, s.rule, f"{c.name}: {s.reason} ({s.files} files)")
                 for s in suggestions
             ]
-    if OPTS.json:
-        emit_json(
-            {
-                cid: [{"rule": s.rule, "reason": s.reason, "files": s.files} for s in ss]
-                for cid, ss in found.items()
-            }
-        )
-    else:
-        if not blocks:
-            console.print("No new suggestions.")
-            return
-        # plain print: rich would read "[[courses...]]" as markup
-        print("\n".join(blocks))
+    written_backup = None
     if write and blocks:
         if not yes and not Confirm.ask(f"Append {len(blocks)} rule(s) to {esc(cfg.path)}?"):
             raise typer.Exit()
-        backup = append_blocks(cfg.path, blocks, "rules suggested by `studip rules suggest`")
-        console.print(f"[green]✓[/green] Appended. Backup: {esc(backup)}")
+        try:
+            written_backup = append_blocks(
+                cfg.path, blocks, "rules suggested by `studip rules suggest`"
+            )
+        except (ConfigError, OSError) as exc:
+            raise fail(f"could not write rules: {exc}", 2) from None
         load_config(cfg.path)
+    if OPTS.json:
+        payload: dict[str, object] = {
+            cid: [{"rule": s.rule, "reason": s.reason, "files": s.files} for s in ss]
+            for cid, ss in found.items()
+        }
+        if written_backup is not None:
+            payload["written"] = len(blocks)
+            payload["backup"] = str(written_backup)
+        emit_json(payload)
+        return
+    if not blocks:
+        console.print("No new suggestions.")
+        return
+    # plain print: rich would read "[[courses...]]" as markup
+    print("\n".join(blocks))
+    if written_backup is not None:
+        console.print(f"[green]✓[/green] Appended. Backup: {esc(written_backup)}")

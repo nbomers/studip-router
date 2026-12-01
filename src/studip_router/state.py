@@ -146,22 +146,46 @@ class State:
 
         private_dir(path.parent)
         self.path = path
+        self._db = sqlite3.connect(path, timeout=15.0)
         try:
-            self._db = sqlite3.connect(path)
             self._db.row_factory = sqlite3.Row
+            self._db.execute("PRAGMA busy_timeout = 15000")
+            import contextlib
+
+            with contextlib.suppress(sqlite3.OperationalError):
+                self._db.execute("PRAGMA journal_mode = WAL")  # may fail on read-only/network FS
             version = self._db.execute("PRAGMA user_version").fetchone()[0]
             if version > SCHEMA_VERSION:
-                self._db.close()
                 raise StateError(
                     f"{path} was written by a newer studip-router (schema {version}); "
                     "update studip-router (`uv tool upgrade studip-router`)"
                 )
-            self._db.executescript(SCHEMA)
-            self._migrate()
-            if version < SCHEMA_VERSION:
-                self._db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-                self._db.commit()
+            has_files = (
+                self._db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'files'"
+                ).fetchone()
+                is not None
+            )
+            if version < SCHEMA_VERSION or not has_files:
+                self._db.executescript(SCHEMA)
+                self._migrate()
+                if version < SCHEMA_VERSION:
+                    self._db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                    self._db.commit()
+        except StateError:
+            self._db.close()
+            raise
+        except sqlite3.OperationalError as exc:
+            self._db.close()
+            msg = str(exc).lower()
+            if "locked" in msg or "busy" in msg:
+                raise StateError(
+                    f"{path} is currently busy ({exc}); another studip-router run may be in "
+                    "progress — try again in a moment"
+                ) from None
+            raise StateError(f"cannot access {path} ({exc})") from None
         except sqlite3.DatabaseError as exc:
+            self._db.close()
             raise StateError(
                 f"{path} is damaged ({exc}). Rename it (e.g. to state.sqlite.broken) and "
                 "sync again: files already on disk are recognised and not downloaded twice"
@@ -348,6 +372,19 @@ class State:
         self._db.execute("DELETE FROM files WHERE file_id = ?", (file_id,))
         self._db.commit()
 
+    def replace_file_record(self, record: FileRecord, old_file_id: str | None = None) -> None:
+        """Upsert ``record`` and optionally remove ``old_file_id`` in a single transaction."""
+        record.synced_at = record.synced_at or now_iso()
+        data = asdict(record)
+        data["routed_by_default"] = int(record.routed_by_default)
+        data["gone"] = int(record.gone)
+        cols = ", ".join(data)
+        marks = ", ".join(f":{k}" for k in data)
+        with self._db:
+            self._db.execute(f"INSERT OR REPLACE INTO files ({cols}) VALUES ({marks})", data)
+            if old_file_id is not None and old_file_id != record.file_id:
+                self._db.execute("DELETE FROM files WHERE file_id = ?", (old_file_id,))
+
     def generated(self, path: str) -> tuple[str, str] | None:
         row = self._db.execute(
             "SELECT sha256, fingerprint FROM generated WHERE path = ?", (path,)
@@ -364,11 +401,15 @@ class State:
     def news_seen(self, news_ids: list[str]) -> set[str]:
         if not news_ids:
             return set()
-        marks = ",".join("?" * len(news_ids))
-        rows = self._db.execute(
-            f"SELECT news_id FROM news_seen WHERE news_id IN ({marks})", news_ids
-        )
-        return {r[0] for r in rows}
+        seen: set[str] = set()
+        for start in range(0, len(news_ids), 500):
+            chunk = news_ids[start : start + 500]
+            marks = ",".join("?" * len(chunk))
+            rows = self._db.execute(
+                f"SELECT news_id FROM news_seen WHERE news_id IN ({marks})", chunk
+            )
+            seen.update(r[0] for r in rows)
+        return seen
 
     def mark_news_seen(self, items: list[tuple[str, str]]) -> None:
         self._db.executemany(

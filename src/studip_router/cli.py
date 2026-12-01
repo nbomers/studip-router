@@ -60,7 +60,6 @@ from .sync import (
 )
 from .wizard import (
     CourseChoice,
-    course_folder_name,
     create_course_folder,
     detect_course_folders,
     detect_default_target,
@@ -73,9 +72,15 @@ from .wizard import (
     offered_courses,
     propose_target,
     render_config,
+    unique_course_folder_names,
 )
 
 # -- helpers ----------------------------------------------------------------------------
+
+
+def _login_cmd() -> str:
+    prof = paths.profile()
+    return f"studip --profile {prof} auth login" if prof else "studip auth login"
 
 
 @app.callback()
@@ -117,9 +122,10 @@ def main_callback(
 @app.command("init")
 def init_cmd(
     force: Annotated[bool, typer.Option("--force", help="Overwrite an existing config.")] = False,
+    config: ConfigOpt = None,
 ) -> None:
     """Interactive setup: login, course list, target folders, config file."""
-    path = paths.config_file()
+    path = config.expanduser() if config is not None else paths.config_file()
     if path.exists() and not force:
         raise fail(f"{path} exists; edit it with `studip config edit` or use --force")
     console.print("[bold]studip-router setup[/bold]  [dim]Enter accepts the suggestion[/dim]\n")
@@ -158,7 +164,7 @@ def init_cmd(
     root_path = (
         options[int(answer) - 1]
         if answer.isdigit() and 0 < int(answer) <= len(options)
-        else Path(answer).expanduser()
+        else Path(answer).expanduser().resolve()
     )
     if problem := unsafe_folder(str(root_path)):  # before anything is created there
         raise fail(f"{root_path}: the course folder location {problem}", 2)
@@ -166,22 +172,28 @@ def init_cmd(
 
     folders = local_course_folders(root_path)
     proposals = [propose_target(c.title, folders) for c in courses]
+    reserved = {p for p in proposals if p} | set(folders)
+    generated_names = unique_course_folder_names([c.title for c in courses], reserved)
     fresh_start = not any(proposals)
     console.print(
         "\n[bold]Which courses should be synced?[/bold] [dim]Enter keeps the suggestion, "
         "'-' skips a course, any other text is the folder name.[/dim]"
     )
     choices = []
-    for course, proposal in zip(courses, proposals, strict=True):
+    for course, proposal, generated in zip(courses, proposals, generated_names, strict=True):
         new_course = fresh_start or newest_semester_course(course, current, upcoming)
-        suggestion = proposal or (course_folder_name(course.title) if new_course else "-")
+        suggestion = proposal or (generated if new_course else "-")
         target = Prompt.ask(f"  [bold]{esc(course.title)}[/bold]", default=suggestion).strip()
         choices.append(
             CourseChoice(
                 course.id, course.title, course.semester_title, None if target == "-" else target
             )
         )
-    course_dirs = [root_path / c.target for c in choices if c.target]
+    course_targets = [c.target for c in choices if c.target]
+    course_dirs = [
+        Path(t).expanduser() if Path(t).expanduser().is_absolute() else root_path / t
+        for t in course_targets
+    ]
     template = detect_course_folders([d for d in course_dirs if d.is_dir()]) or (
         DEFAULT_COURSE_FOLDERS
     )
@@ -193,27 +205,30 @@ def init_cmd(
         if p.strip()
     )
     detected = detect_default_target([d for d in course_dirs if d.is_dir()])
+    fallback_default = (
+        "Sonstiges" if "Sonstiges" in template else (template[-1] if template else "Sonstiges")
+    )
     default_target = Prompt.ask(
         "Folder for files that no rule and no folder name places",
-        default=detected or ("Sonstiges" if "Sonstiges" in template else template[-1]),
+        default=detected or fallback_default,
     )
     text = render_config(base_url, username, root, choices, default_target, template)
     try:  # valid before any folder is created or the password is stored
         parse_config(tomllib.loads(text), path)
     except ConfigError as exc:
         raise fail(f"not written: {'; '.join(exc.problems)}", 2) from None
-    missing = [d for d in course_dirs if not d.is_dir()]
-    if missing and Confirm.ask(
-        f"Create {len(missing)} course folder(s) in {display_path(root_path, home)}, "
-        f"each with {', '.join(template)}?",
-        default=True,  # type: ignore[arg-type]  # rich's stub types `default` too narrowly
-    ):
-        for d in missing:
-            create_course_folder(root_path, d.name, template)
     try:  # first, so a missing keychain leaves no half-finished setup behind
         auth.set_password(base_url, username, password)
     except auth.AuthError as exc:
         raise fail(f"{exc} - the config was not written", 3) from None
+    missing = [(t, d) for t, d in zip(course_targets, course_dirs, strict=True) if not d.is_dir()]
+    if missing and Confirm.ask(
+        f"Create {len(missing)} course folder(s) in {display_path(root_path, home)}"
+        + (f", each with {', '.join(template)}?" if template else "?"),
+        default=True,  # type: ignore[arg-type]  # rich's stub types `default` too narrowly
+    ):
+        for target_str, _ in missing:
+            create_course_folder(root_path, target_str, template)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         shutil.copy2(path, path.with_name(path.name + ".bak"))
@@ -319,11 +334,11 @@ def semester_cmd(
         answer = Prompt.ask(
             f"Folder for the new semester [dim](now {esc(display_path(cfg.root, home))};"
             " '-' keeps it)[/dim]",
-            default=display_path(change.proposed_root, home),
+            default=home_path(change.proposed_root, home),
         ).strip()
         if answer == "-":
             choices.new_root = None
-        elif answer != display_path(change.proposed_root, home):
+        elif answer != home_path(change.proposed_root, home):
             choices.new_root = sem_mod.typed_root(cfg, answer)
         if choices.new_root != change.proposed_root:
             change.proposed_root = choices.new_root
@@ -447,10 +462,13 @@ def sync_cmd(
     out = Console(quiet=quiet or OPTS.json, highlight=False)
     background = send_notification  # the scheduler runs `sync --notify --quiet`
     pause = paths.auth_pause_file()
+    login_cmd = _login_cmd()
     if background and pause.exists():
         # A failed login paused auto-sync so a wrong password cannot lock the account.
-        log_line = "auto-sync paused after a failed login; run `studip auth login`"
+        log_line = f"auto-sync paused after a failed login; run `{login_cmd}`"
         logging.getLogger("studip_router").warning(log_line)
+        if not quiet:
+            raise fail(log_line, 3)
         raise typer.Exit(3)
     if background:
         from . import update_hold
@@ -459,15 +477,18 @@ def sync_cmd(
             held = update_hold.hold_background(cfg, state)
         if held is not None:
             notice, first = held
-            logging.getLogger("studip_router").warning(update_hold.message(notice))
-            if first:
-                notify("studip-router", update_hold.message(notice))
+            msg = update_hold.message(notice)
+            logging.getLogger("studip_router").warning(msg)
+            if first and cfg.notify:
+                notify("studip-router", msg)
+            if not quiet:
+                out.print(f"[yellow]{esc(msg)}[/yellow]")
             return
     try:
         password = auth.get_password(cfg.base_url, cfg.username)
     except auth.AuthError as exc:
-        if background:
-            notify("studip-router", "No password stored - run `studip auth login`.")
+        if background and cfg.notify:
+            notify("studip-router", f"No password stored - run `{login_cmd}`.")
         raise fail(str(exc), 3) from None
     with (
         StudipClient(cfg.base_url, cfg.username, password) as client,
@@ -484,10 +505,10 @@ def sync_cmd(
                     include_large=include_large,
                 )
         except AuthFailed as exc:
-            _pause_auto_sync(background)
-            raise fail(f"{exc}; auto-sync is paused until `studip auth login`", 3) from None
+            _pause_auto_sync(background and cfg.notify)
+            raise fail(f"{exc}; auto-sync is paused until `{login_cmd}`", 3) from None
         except ApiError as exc:
-            if background:
+            if background and cfg.notify:
                 notify("studip-router", f"Sync failed: {exc}")
             raise fail(str(exc)) from None
         pause.unlink(missing_ok=True)  # login works again
@@ -502,6 +523,17 @@ def sync_cmd(
                     out.print(table)
         result = None
         if not dry_run:
+
+            def _dest_label(a) -> str:
+                if a.dest is None:
+                    return a.file.name if a.file else ""
+                c = cfg.courses.get(a.course_id)
+                base = cfg.course_dir(c) if c is not None else cfg.root
+                try:
+                    return str(a.dest.relative_to(base))
+                except ValueError:
+                    return a.dest.name
+
             try:
                 result = execute_plan(
                     sync_plan,
@@ -513,17 +545,17 @@ def sync_cmd(
                     ),
                     on_progress=lambda a: out.print(
                         f"  [{report.STYLE[a.kind]}]{report.SYMBOL[a.kind]}[/] "
-                        + esc(a.dest.name if a.dest else "")
+                        + esc(_dest_label(a))
                     ),
                     on_failed=lambda a, msg: out.print(
-                        f"  [red]✗[/] {esc(a.dest.name if a.dest else '')}  [dim]{esc(msg)}[/]"
+                        f"  [red]✗[/] {esc(_dest_label(a))}  [dim]{esc(msg)}[/]"
                     ),
                 )
             except Locked as exc:
                 raise fail(f"{exc} - try again in a moment", 75) from None
             except AuthFailed as exc:
-                _pause_auto_sync(background)
-                raise fail(f"{exc}; auto-sync is paused until `studip auth login`", 3) from None
+                _pause_auto_sync(background and cfg.notify)
+                raise fail(f"{exc}; auto-sync is paused until `{login_cmd}`", 3) from None
             except KeyboardInterrupt:
                 err.print(
                     "\n[yellow]Interrupted.[/yellow] Finished files are recorded, no "
@@ -538,8 +570,8 @@ def sync_cmd(
                 else []
             )
         except AuthFailed as exc:
-            _pause_auto_sync(background)
-            raise fail(f"{exc}; auto-sync is paused until `studip auth login`", 3) from None
+            _pause_auto_sync(background and cfg.notify)
+            raise fail(f"{exc}; auto-sync is paused until `{login_cmd}`", 3) from None
         sync_plan.warnings += [w for w in client.warnings if w not in sync_plan.warnings]
         to_move = len(pending_moves(cfg, state)) if not dry_run else 0
 
@@ -593,13 +625,16 @@ def sync_cmd(
             raise typer.Exit(1)  # planned errors included
 
 
-def _pause_auto_sync(background: bool) -> None:
+def _pause_auto_sync(send_notice: bool) -> None:
     """A rejected login pauses auto-sync, so a changed password cannot lock the account."""
     pause = paths.auth_pause_file()
     pause.parent.mkdir(parents=True, exist_ok=True)
     pause.write_text("login failed\n")
-    if background:
-        notify("studip-router", "Stud.IP login failed - auto-sync paused. Run `studip auth login`.")
+    if send_notice:
+        notify(
+            "studip-router",
+            f"Stud.IP login failed - auto-sync paused. Run `{_login_cmd()}`.",
+        )
 
 
 def _plan_courses(sync_plan) -> list[tuple[str, str]]:
@@ -633,9 +668,13 @@ def status_cmd(
         default_routed = state.default_routed()
         to_move = pending_moves(cfg, state)
     unconfigured: list[dict] = []
+    remote_error: str | None = None
     if not offline:
         try:
-            with open_client(cfg) as client:
+            password = auth.get_password(cfg.base_url, cfg.username)
+            if password is None:
+                raise auth.AuthError(f"not logged in; run `{_login_cmd()}`")
+            with StudipClient(cfg.base_url, cfg.username, password) as client:
                 sem = resolve_semester(client, cfg.semester)
                 entries, _ = list_courses(client, cfg, sem)
             unconfigured = [
@@ -643,13 +682,14 @@ def status_cmd(
                 for e in entries
                 if e.status is CourseStatus.UNCONFIGURED
             ]
-        except (ApiError, typer.Exit) as exc:
-            if isinstance(exc, ApiError):
+        except (ApiError, auth.AuthError) as exc:
+            remote_error = str(exc)
+            if not OPTS.json:
                 err.print(f"[yellow]Could not reach Stud.IP:[/yellow] {esc(exc)}")
     newer = None
     if cfg.update_check:
         newer = new_version.cached_newer() if offline else new_version.check()
-    data = {
+    data: dict[str, Any] = {
         "newer_version": newer,
         "last_run": dict(last) if last else None,
         "default_routed": [
@@ -659,6 +699,8 @@ def status_cmd(
         "unconfigured_courses": unconfigured,
         "reorganize_pending": [{"from": str(m.src), "to": str(m.dst)} for m in to_move],
     }
+    if remote_error is not None:
+        data["remote_error"] = remote_error
     if OPTS.json:
         emit_json(data)
         return
@@ -705,32 +747,57 @@ def reorganize_cmd(
 ) -> None:
     """Move already synced files to where the current rules would put them."""
     cfg = load_config(config)
+    if OPTS.json and not (dry_run or yes):
+        raise fail("with --json, add --dry-run (show the plan) or --yes (apply it)", 2)
     with State(paths.state_db()) as state:
         moves = plan_reorganize(cfg, state, find_course(cfg, course).id if course else None)
         if OPTS.json and dry_run:
             emit_json([{"from": m.src, "to": m.dst, "problem": m.problem} for m in moves])
             return
         if not moves:
+            if OPTS.json:
+                emit_json({"moved": 0, "failed": [], "moves": []})
+                return
             console.print("[green]✓[/green] Everything is where the rules want it.")
             return
-        table = Table(title="Reorganize", title_justify="left")
-        for col in ("from", "to", "note"):
-            table.add_column(col)
-        for m in moves:
-            base = cfg.root
-            table.add_row(
-                Text(_rel(m.src, base)), Text(_rel(m.dst, base)), Text(m.problem, "yellow")
-            )
-        console.print(table)
+        if not OPTS.json:
+            table = Table(title="Reorganize", title_justify="left")
+            for col in ("from", "to", "note"):
+                table.add_column(col)
+            for m in moves:
+                base = cfg.root
+                table.add_row(
+                    Text(_rel(m.src, base)), Text(_rel(m.dst, base)), Text(m.problem, "yellow")
+                )
+            console.print(table)
         movable = [m for m in moves if not m.problem]
         if dry_run or not movable:
+            if OPTS.json:
+                emit_json({"moved": 0, "failed": [], "moves": []})
             return
         if not yes and not Confirm.ask(f"Move {len(movable)} file(s)? (undo: studip undo)"):
             raise typer.Exit()
-        done, failed = apply_reorganize(moves, state)
+        try:
+            done, failed = apply_reorganize(moves, state)
+        except Locked as exc:
+            raise fail(f"{exc} - try again in a moment", 75) from None
+        if OPTS.json:
+            emit_json(
+                {
+                    "moved": done,
+                    "failed": [
+                        {"from": str(m.src), "to": str(m.dst), "error": msg} for m, msg in failed
+                    ],
+                }
+            )
+            if failed:
+                raise typer.Exit(1)
+            return
         console.print(f"[green]✓[/green] Moved {done} file(s).")
         for m, msg in failed:
             err.print(f"[red]✗[/red] {esc(m.src.name)}: {esc(msg)}")
+        if failed:
+            raise typer.Exit(1)
 
 
 @app.command("undo")
@@ -740,18 +807,35 @@ def undo_cmd(
     ] = False,
 ) -> None:
     """Revert the last `studip reorganize` (downloads are never deleted)."""
+    if OPTS.json and not yes:
+        raise fail("with --json, add --yes to confirm reverting moves", 2)
     with State(paths.state_db()) as state:
         run_id, steps = plan_undo(state)
-        moves = [s for s in steps if s.op == "move"]
-        if run_id is None or not moves:
+        actionable = [s for s in steps if s.op in ("move", "unlink-hardlink") and not s.problem]
+        moves = [s for s in steps if s.op in ("move", "unlink-hardlink")]
+        if run_id is None or not actionable:
+            if OPTS.json:
+                emit_json({"reverted": 0})
+                return
+            for s in moves:
+                if s.problem:
+                    err.print(f"[yellow]![/yellow] {esc(s.dst)}: {esc(s.problem)}")
             console.print("Nothing to undo.")
             return
-        for s in moves:
-            note = f" [yellow]({s.problem})[/yellow]" if s.problem else ""
-            console.print(f"  {esc(s.dst)}\n    → {esc(s.src)}{note}")
-        if not yes and not Confirm.ask(f"Move {len(moves)} file(s) back?"):
+        if not OPTS.json:
+            for s in moves:
+                note = f" [yellow]({s.problem})[/yellow]" if s.problem else ""
+                console.print(f"  {esc(s.dst)}\n    → {esc(s.src)}{note}")
+        if not yes and not Confirm.ask(f"Revert {len(actionable)} step(s)?"):
             raise typer.Exit()
-        console.print(f"[green]✓[/green] Reverted {esc(apply_undo(state, run_id, steps))} move(s).")
+        try:
+            reverted = apply_undo(state, run_id, steps)
+        except Locked as exc:
+            raise fail(f"{exc} - try again in a moment", 75) from None
+        if OPTS.json:
+            emit_json({"reverted": reverted})
+            return
+        console.print(f"[green]✓[/green] Reverted {esc(reverted)} move(s).")
 
 
 def _rel(path: Path, base: Path) -> str:
@@ -956,7 +1040,11 @@ def hoist_global_options(args: list[str]) -> list[str]:
                 rest.append(arg)
             else:
                 head.append(arg)
-        elif arg == "--json" or arg.startswith("--profile="):
+        elif (
+            arg == "--json"
+            or arg.startswith("--profile=")
+            or (arg.startswith("-p") and len(arg) > 2)
+        ):
             head.append(arg)
         elif arg in ("-p", "--profile") and i + 1 < len(args):
             head += args[i : i + 2]

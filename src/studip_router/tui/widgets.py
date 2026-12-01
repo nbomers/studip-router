@@ -159,7 +159,7 @@ class ConfirmScreen(ModalScreen[bool]):
 
     BINDINGS: ClassVar = [
         Binding("y", "answer(True)", "Yes"),
-        Binding("enter", "enter", "Yes", show=False),
+        Binding("enter", "enter", "Confirm", show=False),
         Binding("n,escape", "answer(False)", "No"),
     ]
     ENTER_DELAY = 0.4  # seconds
@@ -178,10 +178,19 @@ class ConfirmScreen(ModalScreen[bool]):
         with Vertical(classes="dialog"):
             yield Label(self.question, classes="question")
             if self.detail:
-                yield Static(self.detail, classes="detail")
+                with VerticalScroll(id="confirm-scroll", can_focus=False):
+                    yield Static(self.detail, classes="detail")
             with Horizontal(classes="buttons"):
-                yield Button("Yes  y", variant="primary", id="yes")
-                yield Button("No  n", id="no")
+                yield Button(
+                    "Yes  (y)",
+                    variant="primary" if self.default else "default",
+                    id="yes",
+                )
+                yield Button(
+                    "No  (n)",
+                    variant="default" if self.default else "primary",
+                    id="no",
+                )
 
     def on_mount(self) -> None:
         self._opened = time.monotonic()
@@ -210,17 +219,38 @@ class PasswordScreen(ModalScreen[str | None]):
         self.error = error
 
     def compose(self) -> ComposeResult:
+        from textual.widgets import Footer
+
+        from .. import auth
+
+        where = (
+            "stored in your OS keychain"
+            if auth.keychain_problem() is None
+            else "used for this session only (no OS keychain)"
+        )
         with Vertical(classes="dialog"):
             yield Label(f"Password for [b]{esc(self.cfg.username)}[/b]")
-            yield Label(f"{esc(self.cfg.base_url)} · stored in your OS keychain", classes="dim")
+            yield Label(f"{esc(self.cfg.base_url)} · {where}", classes="dim")
             if self.error:
                 yield Label(self.error, classes="error")
             yield Input(password=True, placeholder="password", id="password")
+            with Horizontal(classes="buttons"):
+                yield Button("Cancel", id="cancel")
+                yield Button("Log in", variant="primary", id="ok")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.query_one("#password", Input).focus()
 
     @on(Input.Submitted)
     def submitted(self, event: Input.Submitted) -> None:
         self.dismiss(event.value or None)
 
+    @on(Button.Pressed, "#ok")
+    def ok_pressed(self) -> None:
+        self.dismiss(self.query_one("#password", Input).value or None)
+
+    @on(Button.Pressed, "#cancel")
     def action_cancel(self) -> None:
         self.dismiss(None)
 
@@ -237,16 +267,30 @@ class TextScreen(ModalScreen[str | None]):
         self.detail = detail
 
     def compose(self) -> ComposeResult:
+        from textual.widgets import Footer
+
         with Vertical(classes="dialog"):
             yield Label(f"[b]{self.title_text}[/b]")
             if self.detail:
                 yield Label(self.detail, classes="dim")
             yield Input(self.value, id="text")
+            with Horizontal(classes="buttons"):
+                yield Button("Cancel", id="cancel")
+                yield Button("Save", variant="primary", id="ok")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.query_one("#text", Input).focus()
 
     @on(Input.Submitted)
     def submitted(self, event: Input.Submitted) -> None:
         self.dismiss(event.value.strip() or None)
 
+    @on(Button.Pressed, "#ok")
+    def ok_pressed(self) -> None:
+        self.dismiss(self.query_one("#text", Input).value.strip() or None)
+
+    @on(Button.Pressed, "#cancel")
     def action_cancel(self) -> None:
         self.dismiss(None)
 
@@ -275,12 +319,15 @@ class ReportScreen(ModalScreen[None]):
         with Vertical(classes="dialog report"):
             yield Label("[b]Report a file sorted into the wrong folder[/b]")
             yield Static(
-                "Check the text and fill in where it should go. Remove names of people."
-                " [b]Ctrl+O[/b] opens a prefilled new GitHub issue in your browser (you send it"
-                " there), [b]Ctrl+Y[/b] copies the text.",
+                "Check the text and fill in where it should go. Remove names of people. "
+                "Nothing is sent automatically.",
                 classes="detail",
             )
             yield TextArea(self.body, id="report-body")
+            with Horizontal(classes="buttons"):
+                yield Button("Close", id="close")
+                yield Button("Copy", id="copy")
+                yield Button("Open GitHub issue", variant="primary", id="open")
         yield Footer()
 
     def _text(self) -> str:
@@ -288,18 +335,21 @@ class ReportScreen(ModalScreen[None]):
 
         return self.query_one("#report-body", TextArea).text
 
+    @on(Button.Pressed, "#copy")
     def action_copy(self) -> None:
         self.app.copy_to_clipboard(self._text())
         self.notify("Copied (in terminals that allow it; otherwise select the text).")
 
+    @on(Button.Pressed, "#open")
     def action_open(self) -> None:
         import webbrowser
 
         from ..sorting_report import issue_url
 
         if not webbrowser.open(issue_url(self.issue_title, self._text())):
-            self.notify("No browser found; Ctrl+Y copies the text.", severity="warning")
+            self.notify("No browser found; Copy / Ctrl+Y copies the text.", severity="warning")
 
+    @on(Button.Pressed, "#close")
     def action_close(self) -> None:
         self.dismiss(None)
 
@@ -319,16 +369,22 @@ class DetailScreen(ModalScreen[None]):
         self.body = _clean(body)
 
     def compose(self) -> ComposeResult:
-        with VerticalScroll(classes="dialog help"):
-            yield Static(self.body, markup=False)
         from textual.widgets import Footer
 
+        with Vertical(classes="dialog help"):
+            with VerticalScroll(id="detail-scroll"):
+                yield Static(self.body, markup=False)
+            with Horizontal(classes="buttons"):
+                yield Button("Copy", id="copy")
+                yield Button("Close", variant="primary", id="close")
         yield Footer()
 
+    @on(Button.Pressed, "#copy")
     def action_copy(self) -> None:
         self.app.copy_to_clipboard(self.body)
         self.notify("Copied (if your terminal permits clipboard access).")
 
+    @on(Button.Pressed, "#close")
     def action_close(self) -> None:
         self.dismiss(None)
 
@@ -349,11 +405,16 @@ class ChoiceScreen(ModalScreen[Any]):
         self.detail = detail
 
     def compose(self) -> ComposeResult:
+        from textual.widgets import Footer
+
         with Vertical(classes="dialog"):
             yield Label(self.title_text, classes="question")
             if self.detail:
                 yield Static(self.detail, classes="detail")
             yield OptionList(*[Option(label) for _, label in self.choices], id="choices")
+            with Horizontal(classes="buttons"):
+                yield Button("Cancel", id="cancel")
+        yield Footer()
 
     def on_mount(self) -> None:
         self.query_one(OptionList).focus()
@@ -362,6 +423,7 @@ class ChoiceScreen(ModalScreen[Any]):
     def selected(self, event: OptionList.OptionSelected) -> None:
         self.dismiss(self.choices[event.option_index][0])
 
+    @on(Button.Pressed, "#cancel")
     def action_cancel(self) -> None:
         self.dismiss(None)
 
@@ -374,42 +436,48 @@ class ChoiceScreen(ModalScreen[Any]):
 
 HELP = """\
 [b]Everywhere[/b]
-  ↑ ↓  or  j k     move
-  Enter            open / confirm
-  Esc              back
+  ↑ ↓  or  j k     move / scroll
+  Tab / Shift+Tab  jump between fields and buttons
+  Enter            open / edit selected item (or confirm button)
+  Esc              go back / close dialog
+  Ctrl+R           reload from Stud.IP
   ,                settings
   ?                this help
 
 [b]Home[/b]
-  Enter  do the suggested step
+  Enter  do the suggested step     f  open your course folder
   s  sync          p  preview
   w  what's new    r  rules
-  a  announcements o reorganize (u undo)
+  a  announcements o  reorganize (u undo)
   t  dates         m  merge slides
   c  courses       d  doctor
   n  new semester  +  more / fewer
 
-[b]Lists[/b]
-  Space      tick / untick
+[b]Lists & Views[/b]
+  Space      tick / untick or toggle setting
   a          show all (semesters, read announcements)
   x          announcements: mark all read
              courses: remove one gone from Stud.IP
-  f          what's new: show in folder
-  +          preview: a rule for files like this one
+             your rules: delete selected rule
+  f          what's new / courses: show in file manager
+  +          preview: add a rule for files like this one
   b          preview: report a file sorted wrong (you send it)
-  d          preview: full paths and metadata (Ctrl+Y copies)
-  /          preview: filter by course or path
-  v          preview: show / hide files that are not downloaded
-  i          preview: never download this file (again: download it)
-  c          preview: set up new courses
-  v          announcements: switch list / text on small screens
-  u          settings: undo last change
-  Enter      size limit: enter a custom MB value
-  Ctrl+R     sync: list again
-  ← →        change a setting (saved at once)
+  d          preview / reorganize: full paths and details (Ctrl+Y copies)
+  /          preview: filter by course or path (Esc clears)
+  [ / ]      preview: previous / next page
+  v          preview: show / hide skipped files
+             announcements: switch list / text on small screens
+  i          preview / what's new: never download (again: download it)
+  w          rules: add ticked suggestions
+  m          merge slides: merge now
+  u          settings / reorganize: undo last change
+  e          settings: open config file in text editor
+  L / O      settings: log in / log out
+  ← →        settings: change value (saved at once)
+  Enter      size limit: enter custom MB value
 
 [b]Setup[/b]
-  ↓          from the address field into the list of universities
+  ↓ / ↑      move between address field and university list
   r          course step: rename the new folder of a course
   a          course step: tick all / none
 """
@@ -419,8 +487,15 @@ class HelpScreen(ModalScreen[None]):
     BINDINGS: ClassVar = [Binding("escape,q,question_mark", "dismiss_help", "Close")]
 
     def compose(self) -> ComposeResult:
-        with VerticalScroll(classes="dialog help"):
-            yield Static(HELP)
+        from textual.widgets import Footer
 
+        with Vertical(classes="dialog help"):
+            with VerticalScroll(id="help-scroll"):
+                yield Static(HELP)
+            with Horizontal(classes="buttons"):
+                yield Button("Close", variant="primary", id="close")
+        yield Footer()
+
+    @on(Button.Pressed, "#close")
     def action_dismiss_help(self) -> None:
         self.dismiss(None)

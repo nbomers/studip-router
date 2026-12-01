@@ -45,38 +45,45 @@ resembles a category. Actual exam dates reuse the exam vocabulary.
 
 ## Previews and rule tests
 
-Preview uses the same planner and real metadata as sync. Press `d` for the
-selected file's full source, target, size, MIME type, change time and description;
-Ctrl+Y copies the details if the terminal permits clipboard access. Long table
-cells retain both ends, so an extension or path ending remains visible. Press
-`/` to filter course names and paths. Large previews show 500 rows per page;
-`[` and `]` page through the complete plan. Sync still processes the complete
-plan. Press Enter to return to the table, and Escape
-while editing the filter to hide it. This keeps everyday navigation keys active
-when the filter is not being edited.
+Preview uses the same planner and real metadata as sync. Press `Enter` or `d`
+for the selected file's full source, target, size, MIME type, change time and
+description; Ctrl+Y (or the Copy button) copies the details if the terminal
+permits clipboard access. Press `s` (or click **Sync now**) to start the sync.
+Long table cells retain both ends, so an extension or path ending remains
+visible. Press `/` to filter course names and paths. Large previews show 500
+rows per page; `[` and `]` page through the complete plan. Sync still
+processes the complete plan. Press Enter to return to the table, and Escape to
+clear and hide the filter. This keeps everyday navigation keys active when the
+filter is not being edited.
 
-Rules → Test a file name is a simulation. The initial size is 100,000 bytes,
-MIME is `application/octet-stream`, change time is now, description and folder
-type are empty. Edit those fields to test size/date/MIME/description/type rules.
-A hypothetical test cannot predict local-file adoption, download failures or
-server permissions; use Preview for the actual sync plan. Your rules lists every
-configured match condition and respects first-match order.
+Rules → Test a file name is a simulation. The initial size is 1 MB, MIME is
+guessed from the file name when left empty (falling back to
+`application/octet-stream`), change time is now, and description and folder
+type are empty. Edit those fields to test size/date/MIME/description/type rules
+as well as exclusions (`max_size_mb`, excluded MIME types or globs). A
+hypothetical test cannot predict local-file adoption, download failures or
+server permissions; use Preview for the actual sync plan. Your rules lists
+every configured match condition in first-match order and lets you delete
+rules directly (`x` or the **Delete selected rule** button).
 
-## Small terminals and keyboard access
+## Small terminals, mouse and keyboard access
 
 Dialogs, help and report forms are bounded by the terminal width and scroll
-vertically when needed. At widths below 70 columns, announcements show one pane;
-`v` switches between the list and text. Resize is supported without restarting.
-For regular use 80×24 or larger offers the clearest tables. Arrow keys and Tab
-work throughout; j/k are alternatives outside text inputs. Status symbols and
-words accompany colors so color alone is never required to understand a result.
+vertically when needed. Primary screens and dialogs provide clickable action
+buttons alongside keyboard shortcuts, and `f` opens the sync or course folder
+in your file manager. At widths below 70 columns, announcements show one pane;
+Enter opens the selected announcement and `v` switches between the list and
+text. Resize is supported without restarting. For regular use 80×24 or larger
+offers the clearest tables. Arrow keys and Tab work throughout; j/k are
+alternatives outside text inputs. Status symbols and words accompany colors so
+color alone is never required to understand a result.
 
 Settings save immediately and confirm the changed label. `u` restores the last
 config setting changed in the current settings screen; it refuses if that value
 was subsequently changed elsewhere. Theme changes are included. Scheduler and
 account operations have their own confirmations and are not in this undo stack.
-Size limit retains fractional values; press Enter to enter any finite,
-non-negative MB value (0 means no size limit).
+Size limit retains fractional values (`.` or `,`); press Enter to enter any
+finite, non-negative MB value (0 means no size limit).
 
 Terminal and screenreader behavior depends on the emulator's accessibility and
 clipboard support. Headless layout and keyboard tests do not establish complete

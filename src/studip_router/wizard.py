@@ -198,7 +198,8 @@ def render_config(
         "# Add [[courses.<id>.rules]] blocks (or run `studip rules suggest`) to route files.",
     ]
     for c in courses:
-        lines += ["", f"[courses.{key(c.id)}]", f"name = {value(c.title)}  # {c.semester}"]
+        sem_comment = c.semester.replace("\r", " ").replace("\n", " ")
+        lines += ["", f"[courses.{key(c.id)}]", f"name = {value(c.title)}  # {sem_comment}"]
         if c.target is None:
             lines.append("exclude = true")
         else:
@@ -251,9 +252,13 @@ class RootCandidate:
 
 def display_path(path: Path, home: Path) -> str:
     icloud = home / "Library" / "Mobile Documents" / "com~apple~CloudDocs"
-    if path == icloud or icloud in path.parents:
+    if path == icloud:
+        return "iCloud Drive"
+    if icloud in path.parents:
         return "iCloud Drive/" + path.relative_to(icloud).as_posix()
-    if path == home or home in path.parents:
+    if path == home:
+        return "~"
+    if home in path.parents:
         return "~/" + path.relative_to(home).as_posix()
     return str(path)
 
@@ -393,9 +398,26 @@ def newest_semester_course(course: Any, current: Any, upcoming: Any) -> bool:
     return bool(course.runs_in(newest))
 
 
+def unique_course_folder_names(titles: list[str], reserved: set[str] | None = None) -> list[str]:
+    """Short folder names for a list of course titles, deduplicated ("Math", "Math (2)")."""
+    taken = {r.casefold() for r in (reserved or set())}
+    result: list[str] = []
+    for title in titles:
+        base = course_folder_name(title)
+        name, n = base, 2
+        while name.casefold() in taken:
+            name = f"{base} ({n})"
+            n += 1
+        taken.add(name.casefold())
+        result.append(name)
+    return result
+
+
 def create_course_folder(root: Path, name: str, subfolders: tuple[str, ...]) -> Path:
     """Create a course folder with the usual subfolders; existing ones are kept as they are."""
-    course_dir = root / name
+    course_dir = Path(name).expanduser()
+    if not course_dir.is_absolute():
+        course_dir = root / course_dir
     new = not course_dir.exists()
     course_dir.mkdir(parents=True, exist_ok=True)
     if new:

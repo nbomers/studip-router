@@ -35,12 +35,12 @@ from textual.widgets.option_list import Option
 from .. import auth, instances, paths, schedule
 from ..api import ApiError, AuthFailed, StudipClient, base_url_problem, normalize_base_url
 from ..config import DEFAULT_COURSE_FOLDERS, ConfigError, parse, unsafe_folder
+from ..config_io import write_private
 from ..fsutil import sanitize_filename
 from ..models import Course, Semester
 from ..report import esc
 from ..wizard import (
     CourseChoice,
-    course_folder_name,
     create_course_folder,
     detect_course_folders,
     detect_default_target,
@@ -53,6 +53,7 @@ from ..wizard import (
     offered_courses,
     propose_target,
     render_config,
+    unique_course_folder_names,
 )
 from .widgets import ConfirmScreen, TextScreen
 
@@ -93,7 +94,7 @@ def _diagnose(base_url: str) -> str:
             "[yellow]Your university has not enabled the JSON:API of Stud.IP[/yellow] - "
             "studip-router needs it. [dim]Ask the Stud.IP admins to turn it on.[/dim]"
         )
-    if r.status_code != 200:
+    if r.status_code not in (200, 401):
         return f"[dim]The JSON:API answered HTTP {r.status_code}; try again later.[/dim]"
     return "[dim]The JSON:API is reachable; the answer to the login was unexpected.[/dim]"
 
@@ -109,6 +110,7 @@ def _looks_like_address(text: str) -> bool:
 class SetupScreen(Screen):
     BINDINGS: ClassVar = [
         Binding("escape", "back", "Back"),
+        Binding("question_mark,f1", "app.show_help", "Help", show=False),
         Binding("r", "rename", "Folder name", show=False),
         Binding("a", "toggle_all", "All / none", show=False),
     ]
@@ -177,7 +179,9 @@ class SetupScreen(Screen):
                 yield Label("Folder  [dim](created if it does not exist)[/dim]")
                 yield Input(id="root")
                 yield Static(id="root-status", classes="status")
-                yield Button("Next", variant="primary", id="next")
+                with Horizontal(classes="buttons"):
+                    yield Button("Back", id="back2")
+                    yield Button("Next", variant="primary", id="next")
             with Vertical(id="step3", classes="form"):
                 yield Static(id="courses-title")
                 yield SelectionList[int](id="course-select")
@@ -186,6 +190,9 @@ class SetupScreen(Screen):
                 yield Label("Folder for everything else")
                 yield Input(id="default-target")
                 with Horizontal(classes="buttons"):
+                    yield Button("Back", id="back3")
+                    yield Button("Rename folder (r)", id="rename-folder")
+                    yield Button("All / none (a)", id="toggle-all")
                     yield Button("Next", variant="primary", id="next3")
             with Vertical(id="step4", classes="form"):
                 yield Static(
@@ -213,6 +220,7 @@ class SetupScreen(Screen):
                     classes="status",
                 )
                 with Horizontal(classes="buttons"):
+                    yield Button("Back", id="back4")
                     yield Button("Save", variant="primary", id="save")
         yield Footer()
 
@@ -220,6 +228,18 @@ class SetupScreen(Screen):
         for step in ("#step2", "#step3", "#step4"):
             self.query_one(step).display = False
         self.query_one("#url", Input).focus()
+
+    @on(Button.Pressed, "#back2, #back3, #back4")
+    def _back_button(self) -> None:
+        self.action_back()
+
+    @on(Button.Pressed, "#rename-folder")
+    def _rename_button(self) -> None:
+        self._rename_highlighted()
+
+    @on(Button.Pressed, "#toggle-all")
+    def _toggle_all_button(self) -> None:
+        self._toggle_all_courses()
 
     @on(Input.Submitted)
     def next_field(self, event: Input.Submitted) -> None:
@@ -229,7 +249,11 @@ class SetupScreen(Screen):
             self.choose_root()
         elif event.input.id == "url" and self.matches and self.query_one("#unis").display:
             self._pick_uni(0)
-        elif event.input.id not in ("default-target", "course-folders"):
+        elif event.input.id == "course-folders":
+            self.query_one("#default-target", Input).focus()
+        elif event.input.id == "default-target":
+            self.show_defaults()
+        else:
             self.focus_next()
 
     # -- step 1: log in -------------------------------------------------------------
@@ -267,10 +291,13 @@ class SetupScreen(Screen):
         self.query_one("#username", Input).focus()
 
     def on_key(self, event: events.Key) -> None:
-        """↓ in the address field moves into the list of universities."""
+        """↓ in the address field moves into the list of universities; ↑ at top returns."""
         unis = self.query_one("#unis", OptionList)
         if event.key == "down" and self.focused is self.query_one("#url") and unis.display:
             unis.focus()
+            event.stop()
+        elif event.key == "up" and self.focused is unis and (unis.highlighted or 0) == 0:
+            self.query_one("#url", Input).focus()
             event.stop()
 
     @on(Button.Pressed, "#connect")
@@ -333,7 +360,8 @@ class SetupScreen(Screen):
         self.values = values
         self.current, self.upcoming = current, upcoming
         # Setting up shortly before a semester: its courses and its folder name.
-        self.semester = (upcoming or current).title
+        chosen_semester = upcoming or current
+        self.semester = chosen_semester.title if chosen_semester is not None else ""
         self.app.call_from_thread(self._status, "Looking for your course folders…")
         roots = find_roots([c.title for c in courses], self.home)
         self.app.call_from_thread(self.show_roots, courses, roots)
@@ -397,7 +425,7 @@ class SetupScreen(Screen):
         if not text:
             self.query_one("#root-status", Static).update("[yellow]Choose a folder.[/yellow]")
             return
-        root = Path(text).expanduser()
+        root = Path(text).expanduser().resolve()
         if root.exists() and not root.is_dir():
             self.query_one("#root-status", Static).update(
                 f"[yellow]{esc(text)} is a file.[/yellow]"
@@ -425,7 +453,7 @@ class SetupScreen(Screen):
         self.root = root
         folders = local_course_folders(root)
         self.targets = [propose_target(c.title, folders) for c in self.courses]
-        self.names = [course_folder_name(c.title) for c in self.courses]
+        self.names = unique_course_folder_names([c.title for c in self.courses])
         selection = self.query_one(SelectionList)
         selection.clear_options()
         for i, course in enumerate(self.courses):
@@ -451,9 +479,9 @@ class SetupScreen(Screen):
         self.query_one("#step3").display = True
         selection.focus()
 
-    def action_rename(self) -> None:
+    def _rename_highlighted(self) -> None:
         selection = self.query_one(SelectionList)
-        if not self.query_one("#step3").display or self.focused is not selection:
+        if not self.query_one("#step3").display:
             return
         i = selection.highlighted
         if i is None:
@@ -472,14 +500,24 @@ class SetupScreen(Screen):
             TextScreen("Folder name", self.names[i], esc(self.courses[i].title)), renamed
         )
 
-    def action_toggle_all(self) -> None:
+    def action_rename(self) -> None:
+        if self.focused is not self.query_one(SelectionList):
+            return
+        self._rename_highlighted()
+
+    def _toggle_all_courses(self) -> None:
         selection = self.query_one(SelectionList)
-        if not self.query_one("#step3").display or self.focused is not selection:
+        if not self.query_one("#step3").display:
             return
         if len(selection.selected) == selection.option_count:
             selection.deselect_all()
         else:
             selection.select_all()
+
+    def action_toggle_all(self) -> None:
+        if self.focused is not self.query_one(SelectionList):
+            return
+        self._toggle_all_courses()
 
     @on(Button.Pressed, "#next3")
     def show_defaults(self) -> None:
@@ -496,7 +534,7 @@ class SetupScreen(Screen):
         )
         self.query_one("#step3").display = False
         self.query_one("#step4").display = True
-        self.query_one("#save", Button).focus()
+        (switch if available else self.query_one("#notify", Switch)).focus()
 
     # -- step 4: defaults, then save ---------------------------------------------------
 
@@ -559,9 +597,12 @@ class SetupScreen(Screen):
                 self.notify(f"Could not create the folders: {esc(exc)}", severity="error")
                 return
             path = paths.config_file()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text, encoding="utf-8")
-            paths.private_file(path)
+            try:
+                paths.private_dir(path.parent)
+                write_private(path, text)
+            except OSError as exc:
+                self.notify(f"Could not save config: {esc(exc)}", severity="error")
+                return
             self.values.pop("password", None)  # stored in the keychain; drop the copy
             if auto_sync:
                 try:
