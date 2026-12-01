@@ -65,9 +65,6 @@ class RemoteFile:
     folder_type: str = ""  # Stud.IP type of the parent folder, e.g. "HomeworkFolder"
 
 
-EXAM_WORDS = ("klausur", "prüfung", "pruefung", "exam")
-
-
 @dataclass(frozen=True)
 class CourseDate:
     id: str

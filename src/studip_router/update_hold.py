@@ -40,7 +40,7 @@ def mark_seen() -> None:
     with contextlib.suppress(OSError):
         paths.private_dir(path.parent)
         path.write_text(__version__ + "\n", encoding="utf-8")
-    paths.update_hold_file().unlink(missing_ok=True)
+        paths.update_hold_file().unlink(missing_ok=True)
 
 
 def check(cfg: Config, state: State) -> UpdateNotice | None:

@@ -77,7 +77,7 @@ def sanitize_filename(name: str, *, portable: bool = True, mime_type: str = "") 
     if portable or sys.platform == "win32":
         name = name.replace(": ", " - ").replace(":", "-")
         name = _NON_PORTABLE.sub("_", name)
-    name = name.strip().rstrip(". ").lstrip(".").strip()
+    name = name.strip(" .")
     if not name:
         name = "unnamed"
     stem, ext = split_ext(name)
@@ -92,7 +92,7 @@ def truncate_name(stem: str, ext: str, limit: int = MAX_NAME_BYTES) -> str:
     """Shorten ``stem`` so that stem+ext fits ``limit`` UTF-8 bytes."""
     if len(ext.encode()) > 20:  # not a real extension
         stem, ext = stem + ext, ""
-    budget = limit - len(ext.encode())
+    budget = max(limit - len(ext.encode()), 0)
     encoded = stem.encode()
     if len(encoded) > budget:
         stem = encoded[:budget].decode("utf-8", errors="ignore").rstrip(" .")

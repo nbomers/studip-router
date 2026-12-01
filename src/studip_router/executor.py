@@ -160,8 +160,11 @@ def _unzip(action: Action, state: State, run_id: int, outcome: Outcome) -> None:
         log.error("unzip failed for %s: %s", action.dest, exc)
         outcome.failed.append((action, f"unzip failed: {exc}"))
         # A file system problem (disk full, permissions) passes: try again next sync.
-        # A broken or encrypted archive stays as it is until it changes on Stud.IP.
-        if isinstance(exc, OSError) and action.file is not None:
+        # A broken/encrypted archive or archive-internal collision stays until it changes.
+        permanent = isinstance(exc, (FileExistsError, IsADirectoryError, NotADirectoryError)) or (
+            isinstance(exc, OSError) and getattr(exc, "errno", None) == 36  # ENAMETOOLONG
+        )
+        if isinstance(exc, OSError) and not permanent and action.file is not None:
             state.record_failure(action.file.id, UNZIP_RETRY + str(exc))
         return
     if folder is not None:
@@ -187,8 +190,13 @@ def _apply(
     assert action.dest is not None
     if problem := path_problem(action.dest):
         raise OSError(problem)
-    if course_dir is not None and not action.dest.resolve().is_relative_to(course_dir.resolve()):
-        raise OSError("Target escapes the configured course folder (check symlinks).")
+    if course_dir is not None:
+        try:
+            inside = action.dest.resolve().is_relative_to(course_dir.resolve())
+        except (OSError, RuntimeError) as exc:
+            raise OSError(f"Cannot resolve target path ({exc}).") from exc
+        if not inside:
+            raise OSError("Target escapes the configured course folder (check symlinks).")
     if action.kind is Kind.UNZIP:
         return  # the archive is unchanged; execute() extracts it afterwards
     if action.kind is Kind.MKDIR:
@@ -202,7 +210,8 @@ def _apply(
     previous = action.previous
     if action.kind is Kind.ADOPT:
         st = local_stat(action.dest)
-        assert st is not None
+        if st is None:
+            raise OSError(f"file to adopt disappeared before sync: {action.dest}")
         digest = None if st.dataless else sha256_file(action.dest)
         _save(state, action, file, action.dest, st.size, st.mtime, digest, action.version)
         log.info("adopt %s", action.dest)
@@ -225,7 +234,9 @@ def _apply(
 
     if action.kind is Kind.MOVE:  # renamed on Stud.IP: follow with the local copy
         assert previous is not None
-        move_no_clobber(Path(previous.local_path), action.dest)
+        source = Path(previous.local_path)
+        _check_unchanged(previous, source)  # do not silently rename a file edited since preview
+        move_no_clobber(source, action.dest)
         state.journal(run_id, "move", str(action.dest), src=previous.local_path)
         _save(
             state,
@@ -302,10 +313,12 @@ def _save(
     version: int,
     local_sha: str | None = None,
 ) -> None:
-    state.upsert(_record(action, file, path, size, mtime, sha, version, local_sha))
+    record = _record(action, file, path, size, mtime, sha, version, local_sha)
     previous = action.previous
-    if previous is not None and previous.file_id != file.id:  # re-upload replaced it
-        state.delete_file_record(previous.file_id)
+    if previous is not None and previous.file_id != file.id:
+        state.replace_file_record(record, previous.file_id)
+    else:
+        state.upsert(record)
 
 
 def _unchanged_since(previous: FileRecord | None) -> Callable[[Path], bool]:

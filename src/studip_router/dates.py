@@ -157,6 +157,16 @@ def check_dates(
     return changes
 
 
-def upcoming_exams(state: State, now: datetime | None = None) -> list[CourseDate]:
+def upcoming_exams(
+    state: State,
+    now: datetime | None = None,
+    course_ids: set[str] | None = None,
+) -> list[CourseDate]:
     moment = now or datetime.now().astimezone()
-    return [d for d in state.all_course_dates() if d.is_exam and d.end >= moment]
+    exams = [
+        d
+        for d in state.all_course_dates()
+        if d.is_exam and d.end >= moment and (course_ids is None or d.course_id in course_ids)
+    ]
+    exams.sort(key=lambda d: d.start)
+    return exams
