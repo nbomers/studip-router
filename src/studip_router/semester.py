@@ -165,10 +165,15 @@ _NAMED = re.compile(
 
 
 def typed_root(cfg: Config, text: str) -> Path:
-    """A folder typed by the user: "~/..." or absolute as given, anything else next
-    to the current root ("Semester 6" -> sibling of "Semester 5"), never relative to
-    the working directory, which differs for the background sync."""
-    path = Path(text.strip()).expanduser()
+    """A folder typed by the user: "~/...", "iCloud Drive/..." or absolute as given,
+    anything else next to the current root ("Semester 6" -> sibling of "Semester 5"),
+    never relative to the working directory, which differs for the background sync."""
+    raw = text.strip()
+    if raw == "iCloud Drive" or raw.startswith("iCloud Drive/"):
+        icloud = Path.home() / "Library" / "Mobile Documents" / "com~apple~CloudDocs"
+        rest = raw.removeprefix("iCloud Drive").lstrip("/")
+        return icloud / rest if rest else icloud
+    path = Path(raw).expanduser()
     return path if path.is_absolute() else cfg.root.parent / path
 
 

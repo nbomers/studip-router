@@ -17,7 +17,7 @@ from typing import Any
 import tomlkit
 from tomlkit.items import Table
 
-from .config import Config, parse
+from .config import Config, ConfigError, parse
 from .config_io import config_locked, save_config
 
 _backed_up: set[Path] = set()
@@ -38,20 +38,26 @@ def _save(path: Path, doc: tomlkit.TOMLDocument) -> Config:
     return config
 
 
-def _table(doc: Any, keys: tuple[str, ...]) -> Any:
+def _table(doc: Any, keys: tuple[str, ...], path: Path) -> Any:
     node = doc
+    walked: list[str] = []
     for key in keys:
+        walked.append(key)
         if key not in node:
             node[key] = tomlkit.table()
         node = node[key]
+        if not isinstance(node, (dict, Table)):
+            raise ConfigError(path, [f"{'.'.join(walked)}: expected a table, not a single value"])
     return node
 
 
 @config_locked
 def set_value(path: Path, keys: tuple[str, ...], value: Any) -> Config:
     """Set ``keys`` (e.g. ("sync", "on_update")) to ``value``; None removes the key."""
+    if not keys or any(not k for k in keys):
+        raise ConfigError(path, ["invalid empty key"])
     doc = _load(path)
-    table = _table(doc, keys[:-1])
+    table = _table(doc, keys[:-1], path)
     if value is None:
         if keys[-1] in table:
             del table[keys[-1]]
@@ -73,7 +79,7 @@ def get_value(path: Path, keys: tuple[str, ...], default: Any = None) -> Any:
 def set_course(path: Path, course_id: str, **fields: Any) -> Config:
     """Create or update ``[courses.<id>]``; a value of None removes that key."""
     doc = _load(path)
-    courses = _table(doc, ("courses",))
+    courses = _table(doc, ("courses",), path)
     if course_id not in courses:
         courses[course_id] = tomlkit.table()
     course = courses[course_id]
@@ -96,8 +102,8 @@ def edit_courses(
     """
     doc = _load(path)
     if root is not None:
-        _table(doc, ("sync",))["root"] = root
-    table = _table(doc, ("courses",))
+        _table(doc, ("sync",), path)["root"] = root
+    table = _table(doc, ("courses",), path)
     for course_id, fields in courses.items():
         if course_id not in table:
             table[course_id] = tomlkit.table()
@@ -123,6 +129,28 @@ def remove_course(path: Path, course_id: str) -> Config:
         raise KeyError(course_id)
     del courses[course_id]
     return _save(path, doc)
+
+
+@config_locked
+def remove_rule(path: Path, course_id: str, rule_id: str) -> Config:
+    """Delete a single rule (by ``id``) from ``[courses.<course_id>]``."""
+    doc = _load(path)
+    courses = doc.get("courses")
+    if not isinstance(courses, (dict, Table)) or course_id not in courses:
+        raise KeyError(course_id)
+    course = courses[course_id]
+    rules = course.get("rules")
+    if not isinstance(rules, list):
+        raise KeyError(rule_id)
+    for idx, raw in enumerate(rules):
+        if isinstance(raw, (dict, Table)):
+            rid = raw.get("id", f"rule-{idx + 1}")
+            if rid == rule_id:
+                del rules[idx]
+                if not rules:
+                    del course["rules"]
+                return _save(path, doc)
+    raise KeyError(rule_id)
 
 
 def open_in_editor(path: Path) -> str | None:

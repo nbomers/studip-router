@@ -469,7 +469,7 @@ def suggest_rules(
     members: dict[str, list[str]] = {}
     for prefix in sorted(by_prefix):
         parent, _, last = prefix.rpartition("/")
-        pattern = (parent + "/" if parent else "") + folder_pattern(last)
+        pattern = (glob_escape(parent) + "/" if parent else "") + folder_pattern(last)
         members.setdefault(pattern, []).append(prefix)
     grouped: dict[str, tuple[str, int, list[str]]] = {}
     for pattern, names in members.items():
@@ -504,7 +504,7 @@ def suggest_rules(
         return suggestions
     root_files = [f for f in files if not f.folder_path]
     by_category: dict[str, int] = Counter(
-        c for f in root_files if (c := file_category(f.name)) is not None
+        c for f in root_files if (c := file_category(f.name, own)) is not None
     )
     keywords = REMOTE_KEYWORDS
     # Rules apply in order: the same order as the classifier (exams before solutions
@@ -517,7 +517,10 @@ def suggest_rules(
         target = _local_target(category, subdirs, own)
         if target is None:
             continue
-        words = "|".join(_with_umlauts(k) for k in keywords[category] if len(k) > 3)
+        cat_words = tuple(dict.fromkeys((*keywords[category], *((own or {}).get(category, ())))))
+        words = "|".join(_with_umlauts(k) for k in cat_words if len(k) > 3)
+        if not words:
+            words = "|".join(rf"(?<![a-zA-Z]){_with_umlauts(k)}(?![a-zA-Z])" for k in cat_words)
         # Never "Merkblatt", "Examples", "Laufzettel": the classifier's exclusion list
         # as a look-ahead, so the rule does not undo what automatic sorting knows.
         pattern = f"^(?!.*(?:{_RAW_FALSE_FRIENDS}))(?:.*(?:{words}))"
@@ -548,12 +551,12 @@ def folder_pattern(top: str) -> str:
     "Folien" -> "Folien*".
     """
     if not (_NUMBERED.match(top) or _DATE.search(top)):
-        return f"{top}*"
+        return f"{glob_escape(top)}*"
     rest = _NUMBERED.sub("", top)
     words = [w for w in re.split(r"[\s,()]+", rest) if len(w) >= 4 and not _DATE.search(w)]
     if not words:
-        return f"{top}*"
-    return f"*{words[0]}*"
+        return f"{glob_escape(top)}*"
+    return f"*{glob_escape(words[0])}*"
 
 
 def _unique(rule_id: str, taken: set[str]) -> str:

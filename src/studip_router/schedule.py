@@ -67,10 +67,10 @@ def _systemd_dir() -> Path:
     return Path(base).expanduser() / "systemd" / "user"
 
 
-def job_environment() -> dict[str, str]:
+def job_environment(profile: str | None = None) -> dict[str, str]:
     """Pin data paths at installation; never persist credential variables."""
     return {
-        "STUDIP_ROUTER_CONFIG": str(paths.config_file().absolute()),
+        "STUDIP_ROUTER_CONFIG": str(paths.config_file_for(profile).absolute()),
         "STUDIP_ROUTER_STATE_DIR": str(paths.state_dir().absolute()),
     }
 
@@ -80,7 +80,8 @@ def launchd_plist(exe: str, minutes: int, profile: str | None) -> dict:
     if profile:
         args += ["--profile", profile]
     args += ["sync", "--notify", "--quiet"]
-    log = str(paths.state_dir() / "scheduler.log")
+    log_name = f"scheduler-{profile}.log" if profile else "scheduler.log"
+    log = str(paths.state_dir() / log_name)
     return {
         "Label": label(profile),
         "ProgramArguments": args,
@@ -92,7 +93,7 @@ def launchd_plist(exe: str, minutes: int, profile: str | None) -> dict:
         "StandardErrorPath": log,
         "EnvironmentVariables": {
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin",
-            **job_environment(),
+            **job_environment(profile),
         },
     }
 
@@ -111,7 +112,7 @@ def systemd_units(exe: str, minutes: int, profile: str | None) -> tuple[str, str
     args = [exe, *(["--profile", profile] if profile else []), "sync", "--notify", "--quiet"]
     environment = "".join(
         "Environment=" + _systemd_quote(f"{key}={value}", expand_variables=False) + "\n"
-        for key, value in job_environment().items()
+        for key, value in job_environment(profile).items()
     )
     service = (
         "[Unit]\nDescription=studip-router sync\n\n"
@@ -123,6 +124,25 @@ def systemd_units(exe: str, minutes: int, profile: str | None) -> tuple[str, str
         "[Install]\nWantedBy=timers.target\n"
     )
     return service, timer
+
+
+def _parse_timer_minutes(timer: Path) -> int | None:
+    import re
+
+    try:
+        text = timer.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    m = re.search(r"^\s*OnUnitActiveSec\s*=\s*(\d+)\s*min\b", text, re.MULTILINE)
+    if m:
+        return int(m.group(1))
+    m_hr = re.search(r"^\s*OnUnitActiveSec\s*=\s*(\d+)\s*h(?:r|our|ours)?\b", text, re.MULTILINE)
+    if m_hr:
+        return int(m_hr.group(1)) * 60
+    m_day = re.search(r"^\s*OnUnitActiveSec\s*=\s*(\d+)\s*d(?:ay|ays)?\b", text, re.MULTILINE)
+    if m_day:
+        return int(m_day.group(1)) * 1440
+    return None
 
 
 def install(minutes: int, profile: str | None = None) -> Path:
@@ -144,8 +164,8 @@ def install(minutes: int, profile: str | None = None) -> Path:
         unit_dir.mkdir(parents=True, exist_ok=True)
         service, timer = systemd_units(exe, minutes, profile)
         unit = _unit(profile)
-        (unit_dir / f"{unit}.service").write_text(service)
-        (unit_dir / f"{unit}.timer").write_text(timer)
+        (unit_dir / f"{unit}.service").write_text(service, encoding="utf-8")
+        (unit_dir / f"{unit}.timer").write_text(timer, encoding="utf-8")
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
         subprocess.run(["systemctl", "--user", "enable", "--now", f"{unit}.timer"], check=True)
         return unit_dir / f"{unit}.timer"
@@ -161,6 +181,8 @@ def uninstall(profile: str | None = None) -> bool:
         _launchctl("bootout", f"gui/{os.getuid()}/{label(profile)}", check=False)
         plist.unlink()
         return True
+    if not sys.platform.startswith("linux"):
+        raise OSError("scheduling is only supported on macOS (launchd) and Linux (systemd)")
     unit_dir = _systemd_dir()
     unit = _unit(profile)
     timer = unit_dir / f"{unit}.timer"
@@ -169,6 +191,7 @@ def uninstall(profile: str | None = None) -> bool:
     subprocess.run(["systemctl", "--user", "disable", "--now", f"{unit}.timer"], check=False)
     timer.unlink()
     (unit_dir / f"{unit}.service").unlink(missing_ok=True)
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
     return True
 
 
@@ -183,9 +206,18 @@ def status(profile: str | None = None) -> ScheduleStatus:
         return ScheduleStatus(
             True, plist, int(data.get("StartInterval", 0)) // 60, result.returncode == 0
         )
+    if not sys.platform.startswith("linux"):
+        return ScheduleStatus(
+            False,
+            Path(),
+            None,
+            False,
+            "scheduling is only supported on macOS and Linux",
+        )
     timer = _systemd_dir() / f"{_unit(profile)}.timer"
     if not timer.exists():
         return ScheduleStatus(False, timer, None, False)
+    interval = _parse_timer_minutes(timer)
     try:
         result = subprocess.run(
             [
@@ -201,14 +233,14 @@ def status(profile: str | None = None) -> ScheduleStatus:
             timeout=5,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return ScheduleStatus(True, timer, None, False, f"cannot query systemd: {exc}")
+        return ScheduleStatus(True, timer, interval, False, f"cannot query systemd: {exc}")
     if result.returncode:
-        return ScheduleStatus(True, timer, None, False, "cannot query systemd user manager")
+        return ScheduleStatus(True, timer, interval, False, "cannot query systemd user manager")
     properties = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
     active = properties.get("ActiveState", "unknown")
     enabled = properties.get("UnitFileState", "unknown")
     running = properties.get("LoadState") == "loaded" and active == "active"
-    return ScheduleStatus(True, timer, None, running, f"timer {active}, {enabled}")
+    return ScheduleStatus(True, timer, interval, running, f"timer {active}, {enabled}")
 
 
 def _launchctl(*args: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -222,6 +254,8 @@ def run_now(profile: str | None = None) -> bool:
             return False
         _launchctl("kickstart", f"gui/{os.getuid()}/{label(profile)}")
         return True
+    if not sys.platform.startswith("linux"):
+        raise OSError("scheduling is only supported on macOS (launchd) and Linux (systemd)")
     timer = _systemd_dir() / f"{_unit(profile)}.timer"
     if not timer.exists():
         return False

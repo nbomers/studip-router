@@ -176,9 +176,15 @@ def _keywords(v: Any, data: Any) -> dict[str, tuple[str, ...]]:
             v.problems.append(f"{where}: expected a list of words")
             continue
         # the same spelling the names get before matching: "Lab-Report" -> "lab report"
-        result[category] = tuple(
-            re.sub(r"[_\-.+]+", " ", normalise_name(w.strip())).strip() for w in words
-        )
+        cleaned: list[str] = []
+        for w in words:
+            norm = re.sub(r"[_\-.+]+", " ", normalise_name(w.strip())).strip()
+            if not norm:
+                v.problems.append(f"{where}: keyword {w!r} must contain letters or digits")
+            else:
+                cleaned.append(norm)
+        if cleaned:
+            result[category] = tuple(cleaned)
     return result
 
 
@@ -425,11 +431,14 @@ def parse(raw: dict[str, Any], path: Path) -> Config:
             m = v.table(course["merge"], f"{where}.merge", {"source", "output"})
             source = v.get(m, "source", f"{where}.merge", str, "", required=True)
             output = v.get(m, "output", f"{where}.merge", str, "", required=True)
+            if "source" in m and isinstance(m["source"], str):
+                source = v.rel_path(source, f"{where}.merge.source", False)
+            if "output" in m and isinstance(m["output"], str):
+                output = v.rel_path(output, f"{where}.merge.output", False)
+                if "/" in output:
+                    v.problems.append(f"{where}.merge.output: give a file name, not a folder path")
             if source and output:
-                merge = MergeConfig(
-                    v.rel_path(source, f"{where}.merge.source", False),
-                    v.rel_path(output, f"{where}.merge.output", False),
-                )
+                merge = MergeConfig(source, output)
         courses[cid] = CourseConfig(
             id=cid,
             name=v.get(course, "name", where, str, ""),
