@@ -38,7 +38,6 @@ TEMPLATE_VARS = {
     "folder",
     "folder_path",
     "date",
-    "0",
 }
 
 
@@ -170,7 +169,7 @@ def check_template(template: str, regex: re.Pattern[str] | None) -> str | None:
     """Return an error message if the template references unknown variables."""
     allowed = set(TEMPLATE_VARS)
     if regex is not None:
-        allowed |= {str(i) for i in range(1, regex.groups + 1)}
+        allowed |= {str(i) for i in range(0, regex.groups + 1)}
         allowed |= set(regex.groupindex)
     try:
         fields = [f for _, f, _, _ in string.Formatter().parse(template) if f is not None]

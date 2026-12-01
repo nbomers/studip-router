@@ -23,6 +23,10 @@ def key(name: str) -> str:
     return name if _BARE_KEY.match(name) else json.dumps(name, ensure_ascii=False)
 
 
+def _has_control(text: str) -> bool:
+    return any((ord(ch) < 0x20 and ch != "\t") or ord(ch) == 0x7F for ch in text)
+
+
 def value(v: Any) -> str:
     if isinstance(v, bool):
         return "true" if v else "false"
@@ -30,7 +34,7 @@ def value(v: Any) -> str:
         return repr(v)
     if isinstance(v, str):
         # Literal strings keep regexes readable; fall back to basic strings if needed.
-        if "'" not in v and "\n" not in v:
+        if "'" not in v and not _has_control(v):
             return f"'{v}'"
         return json.dumps(v, ensure_ascii=False)
     if isinstance(v, (list, tuple)):
@@ -43,7 +47,8 @@ def value(v: Any) -> str:
 def rule_block(course_id: str, rule: dict[str, Any], comment: str = "") -> str:
     lines = []
     if comment:
-        lines.append(f"# {comment}")
+        safe_comment = comment.replace("\r", " ").replace("\n", " ")
+        lines.append(f"# {safe_comment}")
     lines.append(f"[[courses.{key(course_id)}.rules]]")
     lines += [f"{key(k)} = {value(v)}" for k, v in rule.items()]
     return "\n".join(lines) + "\n"

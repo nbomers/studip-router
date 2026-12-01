@@ -2,7 +2,20 @@
 # Install: studip completion fish > ~/.config/fish/completions/studip.fish
 
 function __studip_courses
-    command studip _complete courses 2>/dev/null
+    set -l tokens (commandline -opc)
+    set -l pflags
+    for i in (seq (count $tokens))
+        switch $tokens[$i]
+            case -p --profile
+                set -l nxt (math $i + 1)
+                if test $nxt -le (count $tokens)
+                    set pflags -p $tokens[$nxt]
+                end
+            case '--profile=*'
+                set pflags -p (string replace -- '--profile=' '' $tokens[$i])
+        end
+    end
+    command studip _complete courses $pflags 2>/dev/null
 end
 
 function __studip_profiles
@@ -11,8 +24,8 @@ end
 
 set -l cmds init open courses semester sync status reorganize undo history news merge doctor tui auth config rules schedule ignore pdf-password dates completion
 complete -c studip -f
-complete -c studip -n "not __fish_seen_subcommand_from $cmds" -s p -l profile -xa '(__studip_profiles)' -d 'Config/state profile'
-complete -c studip -n "not __fish_seen_subcommand_from $cmds" -l json -d 'Machine-readable output'
+complete -c studip -s p -l profile -xa '(__studip_profiles)' -d 'Config/state profile'
+complete -c studip -l json -d 'Machine-readable output'
 complete -c studip -n "not __fish_seen_subcommand_from $cmds" -l version -d 'Show version'
 
 complete -c studip -n "not __fish_seen_subcommand_from $cmds" -a init -d 'Interactive setup'
@@ -39,6 +52,12 @@ complete -c studip -n "not __fish_seen_subcommand_from $cmds" -a pdf-password -d
 
 complete -c studip -n "__fish_seen_subcommand_from open" -xa '(__studip_courses)'
 
+# options taking a config file
+for sub in init open courses semester sync status reorganize news merge dates auth config rules pdf-password
+    complete -c studip -n "__fish_seen_subcommand_from $sub" -s c -l config -rF -d 'Use this config file'
+end
+complete -c studip -n "__fish_seen_subcommand_from ignore; and __fish_seen_subcommand_from add" -s c -l config -rF -d 'Use this config file'
+
 # options taking a course
 for sub in sync reorganize news merge
     complete -c studip -n "__fish_seen_subcommand_from $sub" -l course -xa '(__studip_courses)' -d Course
@@ -49,8 +68,9 @@ complete -c studip -n "__fish_seen_subcommand_from sync" -l include-large -d 'Ig
 complete -c studip -n "__fish_seen_subcommand_from sync" -s v -l verbose -d 'Also list skips'
 complete -c studip -n "__fish_seen_subcommand_from sync" -s q -l quiet -d 'Only print problems'
 complete -c studip -n "__fish_seen_subcommand_from sync" -l notify -d 'Desktop notification'
-complete -c studip -n "__fish_seen_subcommand_from reorganize undo schedule" -s y -l yes -d 'Do not ask'
+complete -c studip -n "__fish_seen_subcommand_from reorganize undo schedule rules config" -s y -l yes -d 'Do not ask'
 complete -c studip -n "__fish_seen_subcommand_from news" -l all -d 'Include read ones'
+complete -c studip -n "__fish_seen_subcommand_from news" -l keep-unread -d 'Do not mark as read'
 complete -c studip -n "__fish_seen_subcommand_from merge" -l force -d 'Download iCloud-only PDFs'
 complete -c studip -n "__fish_seen_subcommand_from dates" -l days -x -d 'Changes of the last N days'
 complete -c studip -n "__fish_seen_subcommand_from dates" -l ics -rF -d 'Write a calendar file'
@@ -74,5 +94,10 @@ complete -c studip -n "__fish_seen_subcommand_from schedule; and __fish_seen_sub
 complete -c studip -n "__fish_seen_subcommand_from rules; and not __fish_seen_subcommand_from list test suggest" -a 'list test suggest'
 complete -c studip -n "__fish_seen_subcommand_from rules; and __fish_seen_subcommand_from list test" -xa '(__studip_courses)'
 complete -c studip -n "__fish_seen_subcommand_from rules; and __fish_seen_subcommand_from test" -s f -l folder -x -d 'Stud.IP folder'
+complete -c studip -n "__fish_seen_subcommand_from rules; and __fish_seen_subcommand_from test" -l size -x -d 'File size in MB'
+complete -c studip -n "__fish_seen_subcommand_from rules; and __fish_seen_subcommand_from test" -l mime -x -d 'MIME type'
+complete -c studip -n "__fish_seen_subcommand_from rules; and __fish_seen_subcommand_from test" -l date -x -d 'Change date (ISO)'
+complete -c studip -n "__fish_seen_subcommand_from rules; and __fish_seen_subcommand_from test" -l description -x -d 'File description'
+complete -c studip -n "__fish_seen_subcommand_from rules; and __fish_seen_subcommand_from test" -l folder-type -x -d 'Stud.IP folder type'
 complete -c studip -n "__fish_seen_subcommand_from rules; and __fish_seen_subcommand_from suggest" -l write -d 'Append to config'
 complete -c studip -n "__fish_seen_subcommand_from rules; and __fish_seen_subcommand_from suggest" -l course -xa '(__studip_courses)'

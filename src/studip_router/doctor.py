@@ -90,8 +90,8 @@ def _check_paths(cfg: Config) -> Iterator[Check]:
                 f"course {label}",
                 Level.FAIL,
                 f"folder {directory} does not exist - renamed or moved? "
-                "Courses (c): Enter chooses its folder. Left the course on Stud.IP? "
-                "Courses (c): x removes it",
+                "Open `studip` → Courses (c) to choose its folder, or remove it with "
+                f"`studip config remove-course {course.id}`",
             )
             continue
         missing = [
@@ -120,7 +120,7 @@ def _check_paths(cfg: Config) -> Iterator[Check]:
             "shared folder",
             Level.WARN,
             f"{len(names)} courses sync into {directory}: {', '.join(names)} - their files "
-            "mix. Courses (c): Enter gives each its own folder",
+            "mix. Open `studip` → Courses (c) to give each its own folder",
         )
     if "Mobile Documents" in str(cfg.root):
         evicted = sum(
@@ -180,17 +180,20 @@ def _check_install() -> Iterator[Check]:
         )
 
 
+def _login_cmd() -> str:
+    prof = paths.profile()
+    return f"studip --profile {prof} auth login" if prof else "studip auth login"
+
+
 def _check_paused() -> Iterator[Check]:
     if paths.auth_pause_file().exists():
-        yield Check(
-            "auto-sync", Level.FAIL, "paused after a failed login - run `studip auth login`"
-        )
+        yield Check("auto-sync", Level.FAIL, f"paused after a failed login - run `{_login_cmd()}`")
     if paths.update_hold_file().exists():
         yield Check(
             "auto-sync",
             Level.WARN,
             "waits after the update: synced files would go to other folders now -"
-            " open studip (Reorganize, o) or run `studip sync` once",
+            " open `studip` (Reorganize, o) or run `studip sync` once",
         )
 
 
@@ -203,7 +206,7 @@ def _check_schedule() -> Iterator[Check]:
         yield Check(
             "auto-sync",
             Level.INFO,
-            "off - turn it on in Settings (,) or with `studip schedule install`",
+            "off - turn it on in `studip` → Settings (,) or run `studip schedule install`",
         )
         return
     level = Level.OK if st.loaded else Level.WARN
@@ -225,7 +228,7 @@ def _check_server(cfg: Config) -> Iterator[Check]:
     except httpx.HTTPError as exc:
         yield Check("server", Level.FAIL, f"{cfg.base_url} not reachable: {exc}")
         return
-    if r.status_code != 200:
+    if r.status_code not in (200, 401):
         yield Check(
             "server",
             Level.FAIL,
@@ -235,10 +238,10 @@ def _check_server(cfg: Config) -> Iterator[Check]:
     yield Check("server", Level.OK, f"{cfg.base_url} JSON:API reachable")
     if paths.auth_pause_file().exists():
         # another login attempt with a password that already failed could lock the account
-        yield Check("login", Level.WARN, "not tested while auto-sync is paused (studip auth login)")
+        yield Check("login", Level.WARN, f"not tested while auto-sync is paused (`{_login_cmd()}`)")
         return
     if not auth.has_password(cfg.base_url, cfg.username):
-        yield Check("login", Level.FAIL, "no password stored; run `studip auth login`")
+        yield Check("login", Level.FAIL, f"no password stored; run `{_login_cmd()}`")
         return
     try:
         client = StudipClient(
@@ -261,21 +264,22 @@ def _check_server(cfg: Config) -> Iterator[Check]:
         yield Check("login", Level.OK, f"as {cfg.username}; current semester: {sem.title}")
         try:
             courseware = [
-                c.name or c.target
-                for c in cfg.courses.values()
-                if not c.exclude and client.courseware_units(c.id)
+                c for c in cfg.courses.values() if not c.exclude and client.courseware_units(c.id)
             ]
         except ApiError as exc:
             yield Check("courseware", Level.WARN, f"not checked: {exc}")
             return
     if courseware:
+        names = ", ".join(c.name or c.target for c in courseware)
+        synced = [c for c in courseware if cfg.course_courseware(c)]
+        if len(synced) == len(courseware):
+            note = "its files are synced"
+        elif synced:
+            note = f"synced for {len(synced)} of {len(courseware)} course(s)"
+        else:
+            note = "turn on 'courseware' in Settings (,) to sync its files"
         yield Check(
             "courseware",
             Level.INFO,
-            f"{len(courseware)} course(s) use Courseware ({', '.join(courseware)}); "
-            + (
-                "its files are synced"
-                if cfg.courseware
-                else "turn on 'courseware' in the settings to sync its files"
-            ),
+            f"{len(courseware)} course(s) use Courseware ({names}); {note}",
         )
