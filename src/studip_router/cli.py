@@ -523,6 +523,17 @@ def sync_cmd(
                     out.print(table)
         result = None
         if not dry_run:
+
+            def _dest_label(a) -> str:
+                if a.dest is None:
+                    return a.file.name if a.file else ""
+                c = cfg.courses.get(a.course_id)
+                base = cfg.course_dir(c) if c is not None else cfg.root
+                try:
+                    return str(a.dest.relative_to(base))
+                except ValueError:
+                    return a.dest.name
+
             try:
                 result = execute_plan(
                     sync_plan,
@@ -534,10 +545,10 @@ def sync_cmd(
                     ),
                     on_progress=lambda a: out.print(
                         f"  [{report.STYLE[a.kind]}]{report.SYMBOL[a.kind]}[/] "
-                        + esc(a.dest.name if a.dest else "")
+                        + esc(_dest_label(a))
                     ),
                     on_failed=lambda a, msg: out.print(
-                        f"  [red]✗[/] {esc(a.dest.name if a.dest else '')}  [dim]{esc(msg)}[/]"
+                        f"  [red]✗[/] {esc(_dest_label(a))}  [dim]{esc(msg)}[/]"
                     ),
                 )
             except Locked as exc:

@@ -683,6 +683,16 @@ async def test_tui_beginner_ux_improvements(tui_env) -> None:
         assert config.load(cfg_path).exclude.mime == ()
         await pilot.press("escape")
 
+        # 7. Pressing 's' directly shows concrete filenames & target folders in Sync now? dialog
+        await _wait(pilot, lambda: isinstance(app.screen, HomeScreen))
+        await pilot.press("s")
+        await _wait(pilot, lambda: isinstance(app.screen, ConfirmScreen))
+        assert "Orga.pdf" in app.screen.detail
+        assert "Sonstiges/" in app.screen.detail
+        await pilot.press("n")
+        await _wait(pilot, lambda: isinstance(app.screen, SyncView))
+        await pilot.press("escape")
+
 
 async def test_setup_screen_help_and_back_button(tmp_path: Path, monkeypatch) -> None:
     from studip_router.tui.app import StudipRouterApp
