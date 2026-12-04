@@ -6,6 +6,37 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-03
+
+### Added
+- Setup: pick the university from 37 Stud.IP installations (checked 2026-11-28,
+  source: studip.de/nutzen); short, editable course folder names; a fourth step
+  with auto-sync (off by default), notifications and the size limit.
+- Sync confirmation and progress show concrete files and their target folders
+  directly before and during download.
+- Sync preview: reasons for skipped files ("type video/mp4", "350 MB > limit
+  200 MB"), programs marked, a sentence in the details on why a file lands in the
+  default folder; `c` sets up new courses from the preview.
+- Terminal UI: clickable action buttons across views, dialogs and setup steps;
+  `f` opens the course folder from Home, Preview and Courses; in-UI rule deletion
+  on the Rules screen; `F1` alongside `?` for Help during setup.
+
+### Changed
+- Terminal UI: `Enter` on Preview and Reorganize opens file details instead of
+  executing immediately, and `Enter` on New semester toggles/edits the row (`s`
+  or the primary button executes). Standard `80×24` terminals keep the next-step
+  card on Home (`COMPACT_HEIGHT = 21`).
+- Sync preview: no course column for a single course, a shorter footer, row keys
+  only where there is a row, no empty table when everything is up to date.
+- Offline: the home status fails after one try (10 s), the preview after two
+  retries; the message names the likely cause (internet, VPN).
+- Rule suggestions that only repeat automatic sorting are left out; the rules
+  screen lists the Stud.IP folders whose files fall through instead.
+- Rule tester: MIME from the file name, size 1 MB, date defaults to today, with
+  exclusion checks shown at the top of the screen.
+- Settings: notifications are greyed while auto-sync is off; Stud.IP address and
+  username are editable under Advanced; dates over half a year away show the year.
+
 ### Fixed
 - Adding a course on the courses screen no longer preselects another course's
   folder (Enter mixed two courses' files); such folders are marked "used by …"
@@ -16,25 +47,19 @@ All notable changes to this project are documented here. The format follows
   base; a 404 from a wrong address no longer claims the JSON:API is disabled.
 - Without an OS keychain the setup saves the config and asks for the password at
   each start instead of failing after the last step.
-
-### Added
-- Setup: pick the university from 37 Stud.IP installations (checked 2026-11-28,
-  source: studip.de/nutzen); short, editable course folder names; a fourth step
-  with auto-sync (off by default), notifications and the size limit.
-- Sync preview: reasons for skipped files ("type video/mp4", "350 MB > limit
-  200 MB"), programs marked, a sentence in the details on why a file lands in the
-  default folder; `c` sets up new courses from the preview.
-
-### Changed
-- Sync preview: no course column for a single course, a shorter footer, row keys
-  only where there is a row, no empty table when everything is up to date.
-- Offline: the home status fails after one try (10 s), the preview after two
-  retries; the message names the likely cause (internet, VPN).
-- Rule suggestions that only repeat automatic sorting are left out; the rules
-  screen lists the Stud.IP folders whose files fall through instead.
-- Rule tester: MIME from the file name, size 1 MB, date defaults to today.
-- Home: the next-step card gives way below 26 rows; settings grey out
-  notifications while auto-sync is off; dates over half a year away show the year.
+- Core & sync hardening: fixed timezone `OverflowError` when sorting announcements
+  without a publication date, hardened SQLite locking/WAL and chunked large
+  `news_seen` queries, paginated `/courseware-units` and handled transient
+  streaming errors without marking files gone, preserved `_vN` versions on
+  adoption, guarded merges/moves/undo against symlink escapes, local edits and
+  dataless iCloud files.
+- Config, CLI & scheduler fixes: stricter rule/merge/rename validation (including
+  `ß`/`ss` prefixes and glob escaping), per-profile scheduler environments and
+  systemd timer parsing, valid single-object `status --json` when unauthenticated,
+  local-date exam countdowns, and `-p/--profile` forwarding in shell completions.
+- Terminal UI fixes: off-UI-thread password verification and reorganize workers,
+  `Esc` clearing active preview filters, `HistoryView` duplicate-key and Linux
+  `xdg-open` fixes, German decimal comma parsing, and accurate mouse-click spans.
 
 ## [0.5.0] - 2026-11-06
 
@@ -452,7 +477,8 @@ First public version.
   keychain; PDFs locked with it are stored without it (also those synced before).
   Other files, unprotected PDFs and PDFs with a different password stay untouched.
 
-[Unreleased]: https://github.com/nbomers/studip-router/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/nbomers/studip-router/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/nbomers/studip-router/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/nbomers/studip-router/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/nbomers/studip-router/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/nbomers/studip-router/compare/v0.4.0...v0.4.1
