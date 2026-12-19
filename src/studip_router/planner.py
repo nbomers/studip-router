@@ -13,6 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from functools import cached_property
 from pathlib import Path
 
 from .config import Config, CourseConfig, ExcludeConfig
@@ -54,7 +55,6 @@ class SkipReason(StrEnum):
     TOO_LARGE = "too large"
     NOT_DOWNLOADABLE = "not downloadable"
     UPDATE_SKIPPED = "update skipped (policy)"
-    LOCAL_MODIFIED = "local copy modified"
     CONFLICT = "name conflict (policy: skip)"
     RULE = "skipped by rule"
     IGNORED = "ignored by you"
@@ -88,10 +88,6 @@ class Action:
     @property
     def transfers(self) -> bool:
         return self.kind in (Kind.DOWNLOAD, Kind.NEW_VERSION, Kind.OVERWRITE)
-
-    @property
-    def changes_disk(self) -> bool:
-        return self.kind not in (Kind.SKIP, Kind.ERROR)
 
     @property
     def unzips(self) -> bool:
@@ -203,11 +199,22 @@ def exclusion_detail(file: RemoteFile, rules: ExcludeConfig) -> str:
     return ""
 
 
-class _Claims:
-    """Paths that are taken: existing files, state entries and this run's targets."""
+class _LocalFiles:
+    """Local candidates for adoption and paths reserved by disk, state or this plan."""
 
-    def __init__(self, existing: list[Path]) -> None:
+    def __init__(self, course_dir: Path, records: dict[str, FileRecord]) -> None:
+        existing = list(walk_files(course_dir))
         self._taken = {path_key(p) for p in existing}
+        self.by_name: dict[str, list[Path]] = {}
+        self.by_base: dict[str, list[Path]] = {}
+        for path in existing:
+            self.by_name.setdefault(name_key(path.name), []).append(path)
+            # Treat a version as an adoption candidate only alongside its base file.
+            base = _unsuffixed(path.name)
+            if base is not None and path_key(path.with_name(base)) in self._taken:
+                self.by_base.setdefault(name_key(base), []).append(path)
+        self.adopted = {path_key(Path(record.local_path)) for record in records.values()}
+        self._taken.update(self.adopted)
 
     def taken(self, path: Path) -> bool:
         return path_key(path) in self._taken
@@ -288,22 +295,6 @@ def plan_course(
         planned_dirs.add(path_key(course_dir))
         plan.actions.append(Action(Kind.MKDIR, course.id, dest=course_dir))
 
-    existing = list(walk_files(course_dir))
-    by_name: dict[str, list[Path]] = {}
-    for p in existing:
-        by_name.setdefault(name_key(p.name), []).append(p)
-    # "a_v2.pdf" also under "a.pdf", but only next to an existing "a.pdf": that is a
-    # version chain this tool wrote (state lost). A lone "Blatt_01.pdf" is no
-    # version of "Blatt.pdf".
-    present = {path_key(p) for p in existing}
-    by_base: dict[str, list[Path]] = {}
-    for p in existing:
-        base = _unsuffixed(p.name)
-        if base is not None and path_key(p.with_name(base)) in present:
-            by_base.setdefault(name_key(base), []).append(p)
-    claims = _Claims(existing + [Path(r.local_path) for r in records.values()])
-    adopted: set[str] = set(path_key(r.local_path) for r in records.values())
-
     remote_ids = {f.id for f in remote_files}
     # Deleted on Stud.IP: a new upload with the same name replaces them (re-upload).
     # Same folder and name: a lecturer replacing a file. "Lösung.pdf" deleted in
@@ -320,7 +311,8 @@ def plan_course(
         if f.folder_type and f.id in records and not records[f.id].folder_type
     }
     unzip_retry = {fid for fid, (_, error, _) in failures.items() if error.startswith(UNZIP_RETRY)}
-    ctx = _Ctx(cfg, plan, claims, route_file, by_name, by_base, adopted, planned_dirs, unzip_retry)
+    ctx = _Ctx(cfg, plan, route_file, records, planned_dirs, unzip_retry)
+    has_skip_rules = any(rule.skip for rule in course.rules)
 
     for file in sorted(remote_files, key=lambda f: (f.folder_path, nfc(f.name))):
         reason: str | None = exclusion_reason(file, excludes)
@@ -334,6 +326,13 @@ def plan_course(
 
         record = records.get(file.id)
         old = None if record else replaced_by_name.get((nfc(file.folder_path), name_key(file.name)))
+        if has_skip_rules and (record is not None or old is not None):
+            rule, _ = first_match(course.rules, file)
+            if rule is not None and rule.skip:
+                plan.actions.append(
+                    Action(Kind.SKIP, course.id, file, reason=f"{SkipReason.RULE} {rule.id}")
+                )
+                continue
         if (
             old is not None
             and old.file_id not in replaced
@@ -365,15 +364,16 @@ def plan_course(
             )
             continue
         dest = course_dir / route.subdir / route.name
+        local = ctx.local
         # Hand-downloaded copies carry the original name, not the renamed one.
         names = [route.name, sanitize_filename(file.name, portable=False), file.name]
 
         # Already on disk (e.g. downloaded by hand earlier)? Adopt instead of duplicating.
-        match = _find_local(by_name, names, file.size, adopted, None) or _find_local(
-            by_base, names, file.size, adopted, None
+        match = _find_local(local.by_name, names, file.size, local.adopted, None) or _find_local(
+            local.by_base, names, file.size, local.adopted, None
         )
         if match is not None:
-            adopted.add(path_key(match))
+            local.adopted.add(path_key(match))
             ver_match = _SUFFIXED.match(match.name)
             adopted_version = int(ver_match.group(2)) if ver_match else 1
             plan.actions.append(
@@ -390,18 +390,18 @@ def plan_course(
             continue
 
         # Same name, different content, fetched by hand this semester: an older version.
-        older = fresh_since and _find_local(by_name, names, None, adopted, fresh_since)
+        older = fresh_since and _find_local(local.by_name, names, None, local.adopted, fresh_since)
         if older:
-            adopted.add(path_key(older))
+            local.adopted.add(path_key(older))
             if cfg.on_update == "skip":
                 plan.actions.append(
                     Action(Kind.SKIP, course.id, file, dest=older, reason=SkipReason.UPDATE_SKIPPED)
                 )
                 continue
             version = 2
-            while claims.taken(dest := with_suffix_number(older, version, "_v{n}")):
+            while local.taken(dest := with_suffix_number(older, version, "_v{n}")):
                 version += 1
-            claims.claim(dest)
+            local.claim(dest)
             plan.actions.append(
                 Action(
                     Kind.NEW_VERSION,
@@ -418,7 +418,7 @@ def plan_course(
         if not _ensure_dir(cfg, plan, dest.parent, planned_dirs, file):
             continue
 
-        if claims.taken(dest):
+        if local.taken(dest):
             if cfg.on_conflict == "skip":
                 plan.actions.append(
                     Action(Kind.SKIP, course.id, file, dest=dest, reason=SkipReason.CONFLICT)
@@ -433,12 +433,12 @@ def plan_course(
                 continue
             original = dest
             n = 2
-            while claims.taken(dest := with_suffix_number(original, n, "_{n}")):
+            while local.taken(dest := with_suffix_number(original, n, "_{n}")):
                 n += 1
             note = f"name taken, renamed from {original.name}"
         else:
             note = ""
-        claims.claim(dest)
+        local.claim(dest)
         plan.actions.append(
             Action(Kind.DOWNLOAD, course.id, file, dest=dest, route=route, note=note)
         )
@@ -471,13 +471,15 @@ def plan_course(
 class _Ctx:
     cfg: Config
     plan: CoursePlan
-    claims: _Claims
     route_file: Router
-    by_name: dict[str, list[Path]]
-    by_base: dict[str, list[Path]]
-    adopted: set[str]
+    records: dict[str, FileRecord]
     planned_dirs: set[str]
-    unzip_retry: set[str] = field(default_factory=set)  # file ids to extract again
+    unzip_retry: set[str]  # file ids to extract again
+
+    @cached_property
+    def local(self) -> _LocalFiles:
+        # A course that is already up to date needs only the stat of each tracked path.
+        return _LocalFiles(self.plan.course_dir, self.records)
 
 
 # Prefix of a failure that is worth retrying: the archive is fine, extracting it was
@@ -520,7 +522,7 @@ def _backoff(failure: tuple[int, str, str] | None) -> str | None:
         return None
     if datetime.now(UTC) - last >= RETRY_AFTER:
         return None
-    return f"failed {count}x ({error[:60]}), retried after 24 h"
+    return f"failed {count}x ({error[:60]}), retry after 24 h"
 
 
 def same_time(stored: str, remote: datetime) -> bool:
@@ -580,8 +582,8 @@ def _plan_known(ctx: _Ctx, file: RemoteFile, record: FileRecord) -> None:
             and not is_locally_modified(record, st, path)
         ):
             dest = path.with_name(route.name)
-            if path_key(dest) != path_key(path) and not ctx.claims.taken(dest):
-                ctx.claims.claim(dest)
+            if path_key(dest) != path_key(path) and not ctx.local.taken(dest):
+                ctx.local.claim(dest)
                 dest_for_unzip = dest
                 plan.actions.append(
                     Action(
@@ -646,9 +648,9 @@ def _plan_known(ctx: _Ctx, file: RemoteFile, record: FileRecord) -> None:
     # "version" policy, or "overwrite" that must not clobber local edits.
     version = record.version + 1
     base = _version_base(path, record.version)
-    while ctx.claims.taken(dest := with_suffix_number(base, version, "_v{n}")):
+    while ctx.local.taken(dest := with_suffix_number(base, version, "_v{n}")):
         version += 1
-    ctx.claims.claim(dest)
+    ctx.local.claim(dest)
     note = reupload + ("local copy modified, kept it" if modified else "")
     plan.actions.append(
         Action(
@@ -698,11 +700,11 @@ def _plan_extracted(ctx: _Ctx, file: RemoteFile, record: FileRecord) -> None:
         route = None
     version = record.version + 1
     base = _version_base(path, record.version)
-    while ctx.claims.taken(dest := with_suffix_number(base, version, "_v{n}")) or (
+    while ctx.local.taken(dest := with_suffix_number(base, version, "_v{n}")) or (
         unzip_target(dest).exists()
     ):
         version += 1
-    ctx.claims.claim(dest)
+    ctx.local.claim(dest)
     plan.actions.append(
         Action(
             Kind.NEW_VERSION,
@@ -721,9 +723,10 @@ def _plan_missing(ctx: _Ctx, file: RemoteFile, record: FileRecord) -> None:
     """A tracked file is gone locally: follow it if it was moved, else download it again."""
     path = Path(record.local_path)
     names = [path.name, sanitize_filename(file.name, portable=False), file.name]
-    moved = _find_local(ctx.by_name, names, record.local_size, ctx.adopted, None)
+    local = ctx.local
+    moved = _find_local(local.by_name, names, record.local_size, local.adopted, None)
     if moved is not None and same_time(record.chdate, file.chdate):
-        ctx.adopted.add(path_key(moved))
+        local.adopted.add(path_key(moved))
         ctx.plan.actions.append(
             Action(
                 Kind.ADOPT,
@@ -740,9 +743,9 @@ def _plan_missing(ctx: _Ctx, file: RemoteFile, record: FileRecord) -> None:
         return
     version = record.version
     base = _version_base(path, record.version)
-    if version > 1 and not base.exists() and not ctx.claims.taken(base):
+    if version > 1 and not base.exists() and not local.taken(base):
         path, version = base, 1  # the original is gone too: restore under its own name
-        ctx.claims.claim(base)
+        local.claim(base)
     try:
         route = ctx.route_file(file)  # only for unzip: the file is restored where it was
     except RenameError:

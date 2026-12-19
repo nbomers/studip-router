@@ -6,7 +6,7 @@ Thanks for helping! Bug reports with `studip doctor` output (remove anything per
 
 ```bash
 git clone https://github.com/nbomers/studip-router && cd studip-router
-uv sync                      # creates .venv with dev dependencies
+uv sync --locked             # creates .venv with dev dependencies
 uv run pytest
 uv run ruff check . && uv run ruff format --check . && uv run mypy
 uv run studip --help
@@ -50,14 +50,19 @@ src/studip_router/
   models.py       shared data types    paths.py      config/state locations, profiles
   report.py       tables, summaries    tomlwrite.py  appending rule blocks
   wizard.py       setup helpers        cli.py        typer CLI
-  tui/            Textual UI: app.py (home), views.py, settings.py, setup.py, widgets.py
+  tui/            Textual UI: app.py (home), workflow screens, settings, setup and widgets
   completions/    zsh, bash and fish scripts (`studip completion`)
 scripts/
   make_screenshots.py   README screenshots (fake data)
+  benchmark_local.py    offline planner benchmark (synthetic files)
   homebrew_formula.py   Homebrew formula for a released version
 ```
 
 Screenshots in the README come from `uv run python scripts/make_screenshots.py` (fake data only).
+
+Run `uv run python scripts/benchmark_local.py` to measure planning and
+reorganization with 1,000, 10,000 and 50,000 local files. Compare revisions on
+the same machine. The benchmark uses disposable files and no Stud.IP connection.
 
 ## Releases
 

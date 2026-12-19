@@ -11,24 +11,19 @@ from rich.prompt import Confirm
 
 from . import auth, paths, report
 from .api import ApiError, AuthFailed, StudipClient
-from .cli_context import OPTS as OPTS
-from .cli_context import ConfigOpt as ConfigOpt
-from .cli_context import CourseOpt as CourseOpt
-from .cli_context import _jsonable as _jsonable
-from .cli_context import app as app
-from .cli_context import auth_app as auth_app
-from .cli_context import config_app as config_app
-from .cli_context import console as console
-from .cli_context import emit_json as emit_json
-from .cli_context import err as err
-from .cli_context import fail as fail
-from .cli_context import find_course as find_course
-from .cli_context import ignore_app as ignore_app
-from .cli_context import load_config as load_config
-from .cli_context import open_client as open_client
-from .cli_context import pdf_app as pdf_app
-from .cli_context import rules_app as rules_app
-from .cli_context import schedule_app as schedule_app
+from .cli_context import (
+    OPTS,
+    ConfigOpt,
+    auth_app,
+    config_app,
+    console,
+    emit_json,
+    fail,
+    find_course,
+    load_config,
+    open_client,
+    pdf_app,
+)
 from .config import ConfigError
 from .executor import unlock_course
 from .fsutil import Locked, exclusive_lock

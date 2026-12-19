@@ -367,11 +367,6 @@ class State:
         self._db.executemany("DELETE FROM failures WHERE file_id = ?", [(f,) for f in stale])
         self._db.commit()
 
-    def delete_file_record(self, file_id: str) -> None:
-        """Forget a file (used by undo); the local file itself is never touched here."""
-        self._db.execute("DELETE FROM files WHERE file_id = ?", (file_id,))
-        self._db.commit()
-
     def replace_file_record(self, record: FileRecord, old_file_id: str | None = None) -> None:
         """Upsert ``record`` and optionally remove ``old_file_id`` in a single transaction."""
         record.synced_at = record.synced_at or now_iso()

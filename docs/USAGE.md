@@ -13,7 +13,7 @@
 | **Default folder** | Where files go that no rule matches (`sync.default_target`, e.g. `Sonstiges`). |
 | **Suggestion** | A rule the tool proposes by comparing Stud.IP folder names with your local folder names (German and English). |
 | **Adopt** | A file you already downloaded by hand is *recorded* instead of downloaded a second time. |
-| **Version** | A file that changed on Stud.IP is saved as `name_v2.pdf` next to the old one; nothing is replaced. |
+| **Version** | By default, a file that changed on Stud.IP is saved as `name_v2.pdf` next to the old one. |
 | **Dry run** | Shows exactly what a sync would do without touching any of your files — it uses the same planner as the real run. |
 | **Profile** | A separate config and state, e.g. for a second university (`--profile NAME`). |
 
@@ -26,8 +26,8 @@
 
 The home screen shows **one next step** — a new course or a new semester to set
 up, files that landed in the default folder, a failed sync, or simply *Sync now* — and `Enter`
-does it. Below are the everyday actions; *More* holds the rest. Every key works
-whether its line is shown or not:
+does it. Below are the everyday actions. Press `+` on Home to expand *More*
+and Esc to collapse it. Home shortcuts work with either menu.
 
 | Key | | Key | |
 |---|---|---|---|
@@ -60,7 +60,7 @@ Right the settings — saved immediately, comments in the config file are kept.<
   <img src="https://raw.githubusercontent.com/nbomers/studip-router/main/docs/screenshots/courses.svg" width="49%" alt="Course list with sync status">
 </p>
 <p align="center">
-  <img src="https://raw.githubusercontent.com/nbomers/studip-router/main/docs/screenshots/sync-confirm.svg" width="49%" alt="One-line summary before syncing">
+  <img src="https://raw.githubusercontent.com/nbomers/studip-router/main/docs/screenshots/sync-confirm.svg" width="49%" alt="Sync confirmation with example files and their destinations">
   <img src="https://raw.githubusercontent.com/nbomers/studip-router/main/docs/screenshots/sync-done.svg" width="49%" alt="Result after the sync">
 </p>
 
@@ -95,14 +95,14 @@ Setup, add the suggested rules, see exactly what would happen, do it.
 
 | Promise | How |
 |---|---|
-| **Nothing is ever deleted** | files removed on Stud.IP are only reported. |
+| **Remote deletions keep local copies** | files removed on Stud.IP are only reported. With ZIP extraction enabled, the archive is removed after successful extraction. |
 | **Nothing is overwritten unnoticed** | name clashes get a suffix, updates become `_v2`; `overwrite` mode never replaces a file you edited (size/mtime/hash check against the state, repeated right before the file is replaced, so an edit made while the preview is open is kept too). |
 | **Dry run == real run** | both use the same planner; the real run only executes the plan and re-checks every file before it writes. A dry run touches none of your files (it only creates the state database and log). |
-| **Downloads are atomic** | `name.part`, fsync, rename, fsync of the folder. Ctrl-C leaves no partial files. |
+| **Downloads are atomic** | a uniquely named `.part` file is flushed, published and followed by a folder flush. Ctrl-C removes the in-progress download's temporary file. |
 | **Your password stays put** | only in the OS keychain (or `STUDIP_ROUTER_PASSWORD`) — never in the config, state, logs or output; crash reports of the UI show no variable values. A rejected login stops at the first attempt and pauses auto-sync, so a wrong password cannot lock your account. |
 | **Config edits are checked** | settings screen and rule suggestions validate before writing; the first change keeps a `config.toml.bak`. |
 | **Private files** | state database and log (course names, paths) are readable only by you (`0600`, folder `0700`). |
-| **Stays on your machine** | the only server contacted is your `server.base_url`; no telemetry. Update check only if you turn it on (*update check* in the settings: pypi.org once a week, nothing sent). |
+| **Local configuration and state** | no telemetry. Downloads can follow HTTPS redirects without forwarding your credentials to the new host. The optional update check queries PyPI at most once a week. |
 
 Found a security problem? See [SECURITY.md](https://github.com/nbomers/studip-router/blob/main/SECURITY.md).
 

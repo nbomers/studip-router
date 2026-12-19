@@ -6,16 +6,17 @@ rules. The command is `studip`; without arguments it opens a terminal UI.
 
 ## Invariants
 
-1. **Never delete** local files. Files removed on Stud.IP are only reported.
-   (`undo` only moves files back and removes *empty* folders it created.)
+1. **Remote deletions leave local copies in place** and are reported once.
+   Optional ZIP extraction removes the archive after successful extraction.
+   `undo` moves files back and can remove empty folders from the original run.
 2. **Never silently overwrite.** Updates follow `on_update`; files the user
    changed locally (size/mtime/hash differ from the state) are never replaced;
    the check is repeated at execution time, right before `os.replace`, because a
    plan can be old (the UI preview stays open).
 3. **Dry run == real run.** One planner produces the actions; the executor
    only performs them.
-4. **Idempotent.** Without remote changes a second sync does nothing: files are
-   identified by Stud.IP file ID, never by their (renamed) local name.
+4. **Incremental.** Tracked files are keyed by Stud.IP file ID. A file with
+   unchanged remote metadata is skipped when its local copy is still present.
 5. **No secrets at rest outside the OS keychain**, never in logs or output, and
    never in crash output (the TUI renders tracebacks without locals; non-JSON
    answers and keychain failures are ordinary errors, not crashes).
@@ -53,10 +54,12 @@ cli.py / tui/   ──► sync.py ──► planner.py ──► executor.py ─
 ```
 
 - **planner** (pure apart from read-only disk access): remote files × state ×
-  disk → actions `download | adopt | new-version | overwrite | mkdir | skip |
-  error`, plus "remote deleted" reports.
-- **executor**: `.part` download → fsync → `os.replace`, sets mtime to the
-  Stud.IP change date, records the state per file, extracts archives.
+  disk → actions `download | adopt | new-version | overwrite | refresh | rename |
+  mkdir | unzip | skip | error`, plus "remote deleted" reports. The recursive
+  local file index is built only when an action needs candidates or collision checks.
+- **executor**: downloads to a temporary file, flushes it and publishes it
+  atomically. It sets the mtime to the Stud.IP change date, records the resulting
+  state per file and extracts archives when requested.
 - **sync**: semester/course selection, running plans, slide merges.
 - **reorganize**: re-applies rules to tracked files with a journal for `undo`.
 - **semester**: finds a semester change (new courses, courses that ended) and
@@ -73,6 +76,7 @@ cli.py / tui/   ──► sync.py ──► planner.py ──► executor.py ─
   NFC, spaces == underscores) and size anywhere in the course folder is
   recorded instead of downloaded. Same name, different size and modified
   since the semester started → treated as an older version (`_v2` next to it).
+  `name_vN` counts as a version of `name` only when `name` exists beside it.
 - *Locally deleted files* are downloaded again to their old path (the folder
   mirrors Stud.IP); a tracked file found elsewhere in the course folder with
   the same name and size is treated as moved and its new path is recorded.
@@ -88,9 +92,6 @@ cli.py / tui/   ──► sync.py ──► planner.py ──► executor.py ─
   records are skipped (`client.warnings`). The executor isolates every file,
   whatever the exception, except `AuthFailed`: a rejected login ends the run at
   once (one attempt, not one per file or course). Files failing 3x are retried daily.
-- *Adoption*: an untracked local file with the remote name and size is adopted.
-  `name_vN` counts as a version of `name` only when `name` exists next to it (a
-  version chain written before the state was lost).
 - *Semesters*: configured courses always sync (unless `exclude = true`); the
   semester only decides which unconfigured courses are announced (current + next
   within 60 days).
@@ -105,13 +106,12 @@ cli.py / tui/   ──► sync.py ──► planner.py ──► executor.py ─
   UI or a manual `studip sync` has run, at most three days, with one
   notification. `<profile>.seen-version` records the version you last looked at.
 - *Update check* (opt-in, `[ui] update_check`): once a week a GET of
-  `pypi.org/pypi/studip-router/json`, cached in `version-check.json`; never from
-  the background sync. The only host besides Stud.IP the tool ever contacts.
-- *Writes*: every file reaches the course folders through `fsutil.publish`
-  (downloads, merged PDFs, unlocked PDFs, moves): an existing file is never replaced
-  unless the caller passes `may_replace`, a check run right before the replace
-  (overwrite: unchanged since we wrote it; merge and unlock: same hash as before).
-  Without hard links, the name is claimed with `O_EXCL` before the rename.
+  `pypi.org/pypi/studip-router/json`, cached in `version-check.json`. The check
+  runs in the UI and online status command.
+- *Writes*: downloads, merged PDFs and unlocked PDFs use `fsutil.publish`.
+  Intentional replacement requires a `may_replace` check immediately before it.
+  Publishing a new path and moving existing files use `move_no_clobber`, which
+  uses a hard link with source removal or an exclusive native rename.
 - *Unzip retries*: a failure from the file system (`OSError`) is stored with the
   prefix `unzip failed, retrying:`; the planner then plans `unzip` for the unchanged
   archive (back-off as for downloads). Broken or encrypted archives are not retried.

@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-19
+
 ### Changed
 
 - Refreshed the home screen with a compact Stud.IP header, clearer keyboard
@@ -14,6 +16,12 @@ All notable changes to this project are documented here. The format follows
 - Added file and path search, course filters and paging to What's new.
 - Added a list of saved files in default folders, exact `file_id` rules and rule details.
 - Separated building one course's slides from building all configured courses.
+- Avoided recursively indexing local files when planning a course that is already
+  up to date. In the synthetic Linux benchmark with 50,000 unchanged files,
+  planning took 4.2 s instead of 13.8 s, with 5.4 MiB instead of 84 MiB of
+  peak traced allocations. This measures local planning only.
+- Updated the README and guides to describe the current setup, keyboard
+  shortcuts and file handling.
 
 ### Fixed
 
@@ -23,6 +31,8 @@ All notable changes to this project are documented here. The format follows
   Metadata-only checks preserve file history and the actual local path.
 - Setup retains course selections and folder names. In narrow terminals, browsing
   announcement titles leaves them unread. Overwrite confirmation defaults to cancel.
+- Skip rules apply to previously synced files, including updates, re-uploads and
+  files missing locally.
 
 ## [0.6.0] - 2026-12-03
 
@@ -495,7 +505,8 @@ First public version.
   keychain; PDFs locked with it are stored without it (also those synced before).
   Other files, unprotected PDFs and PDFs with a different password stay untouched.
 
-[Unreleased]: https://github.com/nbomers/studip-router/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/nbomers/studip-router/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/nbomers/studip-router/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/nbomers/studip-router/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/nbomers/studip-router/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/nbomers/studip-router/compare/v0.4.1...v0.4.2

@@ -7,7 +7,7 @@
 | Problem | Fix |
 |---|---|
 | `authentication failed (HTTP 401)` | `studip auth login` (or `L` in settings); your account needs a Stud.IP password, not SSO-only |
-| `JSON:API not available (HTTP 404)` | the JSON:API is disabled at your university; ask the Stud.IP admins |
+| `JSON:API not available (HTTP 404)` | check the Stud.IP base address. If the correct address still returns 404 for `/jsonapi.php/v1/discovery`, ask the Stud.IP admins whether the API is enabled |
 | `target folder does not exist` | a rule points to a folder that is missing: create it, fix the rule target, or turn on *create folders* in the settings |
 | `course folder does not exist` | the course folder was renamed or moved: point `target` to it (`c` in the UI) or create it |
 | `received an HTML page instead of the file` | log in to Stud.IP in the browser and check the file is accessible |
