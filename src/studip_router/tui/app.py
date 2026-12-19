@@ -249,11 +249,14 @@ class HomeScreen(Screen):
             self._fill_actions("e", "Open the config file")
             return
         logged_in = auth.has_password(cfg.base_url, cfg.username)
-        profile = f" · profile {esc(paths.profile())}" if paths.profile() else ""
-        self.query_one("#who", Static).update(
-            f"{esc(cfg.username)} @ {esc(cfg.base_url.split('//')[-1])}{profile}"
-            f"  [dim]v{__version__}[/dim]"
+        profile = f" · profile {paths.profile()}" if paths.profile() else ""
+        account = Text(
+            f"{cfg.username} @ {cfg.base_url.split('//')[-1]}{profile}",
+            no_wrap=True,
+            overflow="ellipsis",
         )
+        account.append(f"  v{__version__}", style="dim")
+        self.query_one("#who", Static).update(account)
         state_error = ""
         last = successful = None
         tracked = default_routed = failed = 0
@@ -623,8 +626,7 @@ class StudipRouterApp(App):
     #signet { width: 8; height: 3; }
     #logo { width: auto; height: 100%; content-align: left middle; }
     #who { width: 1fr; height: 100%; content-align: right middle; text-align: right;
-           text-overflow: ellipsis;
-           text-wrap: nowrap; padding-left: 1; color: #e0ebff; }
+           padding-left: 1; color: #e0ebff; }
     HomeScreen #next { height: auto; border-left: thick $primary; padding: 1 1;
             background: $primary 12%; margin: 1 2 0 2; }
     #facts { height: auto; padding: 0 3; margin-top: 1; color: $text; }
