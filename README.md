@@ -39,7 +39,8 @@ The screenshots use fictional course data.</sub>
   archived courses. **Rules → Default folders** lets you create a rule for a
   saved file and review the resulting moves separately.
 - **Sync planning** skips the recursive local file scan for courses that are
-  already up to date. A skip rule now also applies to previously synced files.
+  already up to date and reuses folder matches and conflict numbers when
+  planning new files. A skip rule also applies to previously synced files.
 
 See the [changelog](CHANGELOG.md) for the full list and
 [keyboard shortcuts](docs/USABILITY.md) for the redesigned screens.

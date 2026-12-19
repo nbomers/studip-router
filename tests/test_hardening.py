@@ -312,6 +312,35 @@ def test_temp_files_are_unique_and_stale_ones_cleaned(tmp_path: Path) -> None:
     assert fresh.exists() and mine.exists()
 
 
+def test_recursive_cleanup_removes_nested_temporary_paths_without_following_symlinks(
+    tmp_path: Path,
+) -> None:
+    import os
+    import time
+
+    from studip_router.fsutil import cleanup_stale_parts, part_path
+
+    age = (time.time() - 3 * 86400,) * 2
+    course = tmp_path / "course"
+    folder = course / "files"
+    folder.mkdir(parents=True)
+    part = part_path(folder / "slides.pdf")
+    part.touch()
+    os.utime(part, age)
+    extraction = folder / ".slides.12345678.unzip"
+    extraction.mkdir()
+    os.utime(extraction, age)
+    other = tmp_path / "other"
+    other.mkdir()
+    untouched = part_path(other / "slides.pdf")
+    untouched.touch()
+    os.utime(untouched, age)
+    (course / "symlink").symlink_to(other, target_is_directory=True)
+
+    assert set(cleanup_stale_parts(course, recursive=True)) == {part, extraction}
+    assert untouched.exists()
+
+
 def test_parallel_writers_do_not_share_temp_files(cfg, root: Path, tmp_path: Path) -> None:
     from studip_router.executor import fetch_verified
 

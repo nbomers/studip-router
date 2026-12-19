@@ -13,7 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from functools import cached_property
+from functools import cache, cached_property
 from pathlib import Path
 
 from .config import Config, CourseConfig, ExcludeConfig
@@ -33,7 +33,7 @@ from .postprocess import extracted_instead, unzip_target
 from .rename import RenameError, target_name
 from .rules import first_match
 from .state import FileRecord
-from .suggest import auto_route, local_subdirs
+from .suggest import auto_router, local_subdirs
 
 
 class Kind(StrEnum):
@@ -126,16 +126,17 @@ def build_router(cfg: Config, course: CourseConfig, semester: str = "") -> Route
     options = cfg.course_rename(course)
     unzip = cfg.course_unzip(course)
     label = course.name or course.target
-    subdirs = local_subdirs(cfg.course_dir(course)) if cfg.auto_route else []
+
+    @cache
+    def route_automatically() -> Callable[[str, str, str], tuple[str, str, str] | None]:
+        return auto_router(local_subdirs(cfg.course_dir(course)), cfg.keywords)
 
     def route(file: RemoteFile) -> Route:
         rule, regex_match = first_match(course.rules, file)
         if rule is None:
             name = target_name(file, None, options)
-            if subdirs and (
-                found := auto_route(
-                    file.folder_path, file.folder_type, file.name, subdirs, cfg.keywords
-                )
+            if cfg.auto_route and (
+                found := route_automatically()(file.folder_path, file.folder_type, file.name)
             ):
                 category, target, why = found
                 return Route(target, name, rule_id=f"auto:{category}", unzip=unzip, why=why)
@@ -215,12 +216,23 @@ class _LocalFiles:
                 self.by_base.setdefault(name_key(base), []).append(path)
         self.adopted = {path_key(Path(record.local_path)) for record in records.values()}
         self._taken.update(self.adopted)
+        self._next_suffix: dict[str, int] = {}
 
     def taken(self, path: Path) -> bool:
         return path_key(path) in self._taken
 
     def claim(self, path: Path) -> None:
         self._taken.add(path_key(path))
+
+    def conflict_target(self, original: Path) -> Path:
+        # A claimed path stays occupied for this plan. Keep the exact spelling as
+        # the key because different spellings can truncate differently in UTF-8.
+        name = str(original)
+        n = self._next_suffix.get(name, 2)
+        while self.taken(dest := with_suffix_number(original, n, "_{n}")):
+            n += 1
+        self._next_suffix[name] = n + 1
+        return dest
 
 
 def is_locally_modified(
@@ -431,11 +443,8 @@ def plan_course(
                     )
                 )
                 continue
-            original = dest
-            n = 2
-            while local.taken(dest := with_suffix_number(original, n, "_{n}")):
-                n += 1
-            note = f"name taken, renamed from {original.name}"
+            note = f"name taken, renamed from {dest.name}"
+            dest = local.conflict_target(dest)
         else:
             note = ""
         local.claim(dest)

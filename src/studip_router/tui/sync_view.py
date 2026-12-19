@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from functools import cached_property
+from itertools import islice
 from pathlib import Path
 from typing import ClassVar
 
@@ -30,7 +33,7 @@ from ..planner import Action, CoursePlan, Kind, SkipReason, exclusion_detail
 from ..reorganize import (
     pending_moves,
 )
-from ..report import STYLE, SYMBOL, esc, reorganize_hint, summarize, unlocked_lines
+from ..report import STYLE, SYMBOL, esc, reorganize_hint, unlocked_lines
 from ..sorting_report import report_text
 from ..state import State, StateError
 from ..sync import (
@@ -76,6 +79,73 @@ def size_text(size: int) -> str:
     return f"{size / 1024**2:.1f} MB"
 
 
+@dataclass
+class _Preview:
+    rows: list[tuple[CoursePlan, Action]]
+    visible_rows: int
+    course_count: int
+    course_count_with_skipped: int
+    skipped: dict[str, int]
+    problems: int
+    programs: int
+    default_count: int
+    default_folders: list[str]
+    headline: str
+
+    @cached_property
+    def search_text(self) -> list[str]:
+        terms = []
+        for course_plan, action in self.rows:
+            course = course_plan.course
+            name = course.name or course.target
+            file = action.file
+            remote = f"{file.folder_path}/{file.name}".lstrip("/") if file else ""
+            local = rel(action.dest, course_plan.course_dir) if action.dest else ""
+            terms.append(f"{name} {remote} {local}".casefold())
+        return terms
+
+    @classmethod
+    def build(cls, plan: SyncPlan, cfg: Config) -> _Preview:
+        errors: list[tuple[CoursePlan, Action]] = []
+        defaulted: list[tuple[CoursePlan, Action]] = []
+        others: list[tuple[CoursePlan, Action]] = []
+        skipped_rows: list[tuple[CoursePlan, Action]] = []
+        courses: set[str] = set()
+        all_courses: set[str] = set()
+        default_folders: set[str] = set()
+        programs = 0
+        for course_plan in plan.plans:
+            course = course_plan.course
+            for action in course_plan.actions:
+                row = (course_plan, action)
+                all_courses.add(course.id)
+                if action.kind is Kind.SKIP:
+                    skipped_rows.append(row)
+                    continue
+                courses.add(course.id)
+                if action.file is not None and is_program(action.file.name):
+                    programs += 1
+                if action.kind is Kind.ERROR:
+                    errors.append(row)
+                elif is_default_routed(action):
+                    defaulted.append(row)
+                    default_folders.add(cfg.course_default_target(course))
+                else:
+                    others.append(row)
+        return cls(
+            rows=[*errors, *defaulted, *others, *skipped_rows],
+            visible_rows=len(errors) + len(defaulted) + len(others),
+            course_count=len(courses),
+            course_count_with_skipped=len(all_courses),
+            skipped=skipped_reasons(plan),
+            problems=len(errors),
+            programs=programs,
+            default_count=len(defaulted),
+            default_folders=sorted(default_folders),
+            headline=plan_summary_short(plan),
+        )
+
+
 class SyncView(View):
     """Preview table; with ``auto`` it asks to sync right away (home: "s")."""
 
@@ -108,6 +178,7 @@ class SyncView(View):
         self._generation = 0
         self.row_actions: list[Action] = []
         self.plan: SyncPlan | None = None
+        self._preview: _Preview | None = None
         self._plan_cfg: Config | None = None
         self.page = 0
         self.page_size = 500
@@ -261,7 +332,7 @@ class SyncView(View):
         )
         self.query_one("#btn-refresh", Button).disabled = self.running or self.used
         skip = self.query_one("#btn-skipped", Button)
-        skip.disabled = not self.plan or not skipped_reasons(self.plan)
+        skip.disabled = self._preview is None or not self._preview.skipped
         skip.label = "Hide skipped (v)" if self.show_skipped else "Show skipped (v)"
         self.query_one("#btn-prev", Button).disabled = not self.plan or self.page == 0
         self.query_one("#btn-next", Button).disabled = not self.plan or (
@@ -345,6 +416,9 @@ class SyncView(View):
         if self.running:
             return
         first = self.plan is None
+        if self.plan is not plan or self._preview is None:
+            self._preview = _Preview.build(plan, cfg or self.cfg)
+        preview = self._preview
         self.plan = plan
         if cfg is not None:
             self._plan_cfg = cfg
@@ -354,51 +428,36 @@ class SyncView(View):
         self.query_one(RichLog).display = False
         table = self.query_one(DataTable)
         # One course in the table: the course column only repeats it.
-        courses_shown = {
-            p.course.id
-            for p in plan.plans
-            if any(self.show_skipped or a.kind is not Kind.SKIP for a in p.actions)
-        }
-        self._columns(len(courses_shown) > 1)
+        course_count = (
+            preview.course_count_with_skipped if self.show_skipped else preview.course_count
+        )
+        self._columns(course_count > 1)
         self.row_actions = []
 
-        def order(a: Action) -> int:  # problems first, then what needs a look
-            if a.kind is Kind.ERROR:
-                return 0
-            if is_default_routed(a):
-                return 1
-            return 3 if a.kind is Kind.SKIP else 2
-
         query = self.query_one("#plan-filter", Input).value.casefold().strip()
-        programs = 0
-        matched_items: list[tuple[Action, CoursePlan, str, str]] = []
-        for course_plan in plan.plans:
-            name = course_plan.course.name or course_plan.course.target
-            # the local folder name is short and the one you know ("Analysis I")
-            short = Path(course_plan.course.target).name or name
-            for a in course_plan.actions:
-                if a.file is not None and a.kind is not Kind.SKIP and is_program(a.file.name):
-                    programs += 1
-                if a.kind is Kind.SKIP and not self.show_skipped:
-                    continue
-                remote = f"{a.file.folder_path}/{a.file.name}".lstrip("/") if a.file else ""
-                local = rel(a.dest, course_plan.course_dir) if a.dest else ""
-                if query and query not in f"{name} {remote} {local}".casefold():
-                    continue
-                matched_items.append((a, course_plan, short, local))
-        matched_items.sort(key=lambda item: order(item[0]))
-        matched = len(matched_items)
+        rows = preview.rows
+        total = len(rows) if self.show_skipped else preview.visible_rows
+        matched = total
+        if query:
+            rows = [
+                row
+                for row, terms in islice(zip(preview.rows, preview.search_text, strict=True), total)
+                if query in terms
+            ]
+            matched = len(rows)
         last_page = max(0, (matched - 1) // self.page_size)
         self.page = max(0, min(self.page, last_page))
         start = self.page * self.page_size
-        for a, course_plan, short, local in matched_items[start : start + self.page_size]:
-            exclude = self.cfg.course_exclude(course_plan.course)
+        for course_plan, a in rows[start : min(start + self.page_size, matched)]:
+            course = course_plan.course
+            short = Path(course.target).name or course.name or course.target
+            local = rel(a.dest, course_plan.course_dir) if a.dest else ""
             note, note_style = why(a)
             if (
                 a.kind is Kind.SKIP
                 and a.file is not None
                 and a.reason in EXCLUSIONS
-                and (detail := exclusion_detail(a.file, exclude))
+                and (detail := exclusion_detail(a.file, self.cfg.course_exclude(course)))
             ):
                 note = f"{a.reason}: {detail}"
             flagged = is_default_routed(a)
@@ -442,21 +501,15 @@ class SyncView(View):
                 sem += " · " + course_status(plan)
         else:
             sem = course_status(plan)
-        counts = summarize(plan)
-        if counts.get("error"):
-            lines.append(f"! {plural(counts['error'], 'problem')} · see details")
-        if counts.get("default-routed"):
-            folders = {
-                self.cfg.course_default_target(p.course)
-                for p in plan.plans
-                if any(is_default_routed(a) for a in p.actions)
-            }
-            n = counts["default-routed"]
+        if preview.problems:
+            lines.append(f"! {plural(preview.problems, 'problem')} · see details")
+        if preview.default_folders:
+            n = preview.default_count
             lines.append(
                 f"[yellow]! [b]{esc(n)}[/b] {'file goes' if n == 1 else 'files go'} to "
-                f"[b]{esc(', '.join(sorted(folders)))}[/b][/yellow] [dim]- no match[/dim]"
+                f"[b]{esc(', '.join(preview.default_folders))}[/b][/yellow] [dim]- no match[/dim]"
             )
-        skipped = skipped_reasons(plan)
+        skipped = preview.skipped
         if skipped:
             detail = ", ".join(f"{n} {r}" for r, n in skipped.items())
             toggle = "v hides them" if self.show_skipped else "v shows them"
@@ -464,10 +517,10 @@ class SyncView(View):
                 f"[dim]◎ {esc(sum(skipped.values()))} not downloaded ({esc(detail)}) - "
                 f"{toggle}[/dim]"
             )
-        if programs:
+        if preview.programs:
             lines.append(
-                f"[dim]⚙ {plural(programs, 'program file')} (.exe, scripts …) - downloaded, "
-                "never opened from here[/dim]"
+                f"[dim]⚙ {plural(preview.programs, 'program file')} (.exe, scripts …) "
+                "- downloaded, never opened from here[/dim]"
             )
         if plan.unconfigured:
             lines.append(
@@ -475,9 +528,6 @@ class SyncView(View):
                 "[dim]- c sets them up[/dim]"
             )
         if query:
-            total = sum(
-                self.show_skipped or a.kind is not Kind.SKIP for p in plan.plans for a in p.actions
-            )
             lines.insert(
                 0,
                 f"{matched} of {total} shown · Sync applies to all {todo}"
@@ -491,7 +541,7 @@ class SyncView(View):
             )
         extra = "".join(f"\n{line}" for line in lines)
         if todo:
-            self.status(f"{plan_summary_short(plan)} · {esc(sem)}{extra}")
+            self.status(f"{preview.headline} · {esc(sem)}{extra}")
         elif plan.unavailable or plan.planning_errors:
             self.status(f"[b]Incomplete preview[/b] · {esc(sem)}{extra}")
         elif not plan.plans:
@@ -572,11 +622,9 @@ class SyncView(View):
         return text or action.reason or "-"
 
     def _todo(self) -> int:
-        if not self.plan:
+        if self._preview is None:
             return 0
-        return sum(
-            1 for p in self.plan.plans for a in p.actions if a.kind not in (Kind.SKIP, Kind.ERROR)
-        )
+        return self._preview.visible_rows - self._preview.problems
 
     def action_enter_action(self) -> None:
         if self.running:
@@ -672,6 +720,7 @@ class SyncView(View):
     def _discard_plan(self) -> None:
         self._generation += 1
         self.plan = None
+        self._preview = None
         self.row_actions.clear()
         self.page = 0
         table = self.query_one(DataTable)

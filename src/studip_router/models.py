@@ -23,7 +23,6 @@ class Course:
     title: str
     start_semester: Semester | None  # None: no semester (study groups, "unlimited")
     end_semester: Semester | None  # None means "unlimited"
-    course_type: str = ""
 
     def runs_in(self, semester: Semester) -> bool:
         """True if the course is active during ``semester``."""

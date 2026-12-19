@@ -50,6 +50,7 @@ def test_second_run_is_noop(cfg: Config, state: State, monkeypatch: pytest.Monke
         pytest.fail(f"Unchanged files should not require indexing {path}")
 
     monkeypatch.setattr("studip_router.planner.walk_files", unexpected_walk)
+    monkeypatch.setattr("studip_router.planner.local_subdirs", unexpected_walk)
     downloads = FakeDownloads()
     plan = _sync(cfg, state, files, downloads)
     assert plan.actions == []
@@ -91,6 +92,26 @@ def test_two_remote_files_same_name(cfg: Config, state: State) -> None:
     files = [remote("a.pdf", id="x", folder="A"), remote("a.pdf", id="y", folder="B")]
     plan = _sync(cfg, state, files)
     assert sorted(a.dest.name for a in plan.actions) == ["a.pdf", "a_2.pdf"]
+
+
+def test_repeated_conflicts_skip_existing_and_newly_claimed_suffixes(
+    cfg: Config, state: State, root: Path
+) -> None:
+    cfg = replace(cfg, rename=replace(cfg.rename, pad_numbers=0))
+    dest = root / "Example Course" / "Sonstiges"
+    (dest / "notes_2.pdf").write_bytes(b"existing")
+    files = [
+        remote("notes.pdf", id="a", folder="A"),
+        remote("notes.pdf", id="b", folder="B"),
+        remote("notes_4.pdf", id="c", folder="C"),
+        remote("notes.pdf", id="d", folder="D"),
+    ]
+    assert [a.dest.name for a in _plan(cfg, state, files).actions] == [
+        "notes.pdf",
+        "notes_3.pdf",
+        "notes_4.pdf",
+        "notes_5.pdf",
+    ]
 
 
 @pytest.mark.parametrize("policy", ["error", "skip"])

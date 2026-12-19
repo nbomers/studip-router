@@ -1,9 +1,8 @@
 """Known Stud.IP installations with the JSON:API enabled, offered in the setup.
 
-Every entry was checked: ``<url>/jsonapi.php/v1/discovery`` answered 200 or 401 (the
-JSON:API exists) on the date below; the list comes from SOURCE. Universities change
-their learning platform, so this list is a shortcut, never complete: typing any
-address by hand always works too.
+The list comes from https://www.studip.de/nutzen. On 2026-11-28, each entry's
+``<url>/jsonapi.php/v1/discovery`` answered 200 or 401. Universities change
+their learning platform, and setup also accepts addresses entered by hand.
 """
 
 from __future__ import annotations
@@ -11,9 +10,6 @@ from __future__ import annotations
 import re
 
 from .fsutil import nfc
-
-CHECKED = "2026-11-28"  # date of the last check of every URL below
-SOURCE = "https://www.studip.de/nutzen"  # the operators' own list of installations
 
 # (name of the university, base address of its Stud.IP, other words people search for)
 INSTANCES: tuple[tuple[str, str, str], ...] = (

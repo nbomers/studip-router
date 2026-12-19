@@ -20,6 +20,10 @@ All notable changes to this project are documented here. The format follows
   up to date. In the synthetic Linux benchmark with 50,000 unchanged files,
   planning took 4.2 s instead of 13.8 s, with 5.4 MiB instead of 84 MiB of
   peak traced allocations. This measures local planning only.
+- Reused automatic folder classifications and local destinations per course.
+  Planning repeated filename conflicts resumes at the next unused suffix.
+- Reduced directory scans during sync cleanup and reused preview ordering and
+  counts when navigating large plans.
 - Updated the README and guides to describe the current setup, keyboard
   shortcuts and file handling.
 

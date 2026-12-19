@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import re
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cache, lru_cache, partial
 from pathlib import Path
 from typing import Any
 
@@ -222,16 +225,24 @@ def local_subdirs(course_dir: Path, depth: int = 2) -> list[str]:
 
     def walk(directory: Path, prefix: str, level: int) -> None:
         try:
-            entries = sorted(p for p in directory.iterdir() if p.is_dir())
+            with os.scandir(directory) as entries:
+                names = sorted(
+                    entry.name
+                    for entry in entries
+                    if not entry.name.startswith(".")
+                    and not is_ignored(entry.name)
+                    and (
+                        entry.is_dir(follow_symlinks=False)
+                        or (entry.is_symlink() and (directory / entry.name).is_dir())
+                    )
+                )
         except OSError:
             return
-        for entry in entries:
-            if entry.name.startswith(".") or is_ignored(entry.name):
-                continue
-            rel = f"{prefix}{nfc(entry.name)}"
+        for name in names:
+            rel = f"{prefix}{nfc(name)}"
             result.append(rel)
             if level < depth:
-                walk(entry, rel + "/", level + 1)
+                walk(directory / name, rel + "/", level + 1)
 
     walk(course_dir, "", 1)
     return result
@@ -259,15 +270,6 @@ def folder_category(folder_path: str, own: Keywords | None = None) -> str | None
         if (category := _category(part, own)) is not None:
             return category
     return None
-
-
-def auto_target(folder_path: str, subdirs: list[str]) -> tuple[str, str] | None:
-    """(category, local folder) for a file without a matching rule, if both are clear."""
-    category = folder_category(folder_path)
-    if category is None:
-        return None
-    target = _local_target(category, subdirs)
-    return (category, target) if target is not None else None
 
 
 # Stud.IP folder types whose purpose is fixed, whatever the folder is called.
@@ -322,32 +324,34 @@ def file_category(name: str, own: Keywords | None = None) -> str | None:
     return category
 
 
-def auto_route(
-    folder_path: str,
-    folder_type: str,
-    name: str,
-    subdirs: list[str],
-    own: Keywords | None = None,
-) -> tuple[str, str, str] | None:
-    """(category, local folder, why) for a file no rule matches.
+def auto_router(
+    subdirs: list[str], own: Keywords | None = None
+) -> Callable[[str, str, str], tuple[str, str, str] | None]:
+    """Build automatic sorting for one course's folders and keywords.
 
     The Stud.IP folder name decides first, then the Stud.IP folder type, then the
     file name - but the name only when the folder says nothing ("Material",
     "Allgemeiner Dateiordner", the course root): a folder called "Folien" keeps
     everything in it together.
     """
-    candidates: list[tuple[str, str]] = []
-    if (category := folder_category(folder_path, own)) is not None:
-        candidates.append((category, "folder name"))
-    elif (category := FOLDER_TYPES.get(folder_type.casefold())) is not None:
-        candidates.append((category, "Stud.IP folder type"))
-    elif (category := file_category(name, own)) is not None:
-        candidates.append((category, "file name"))
-    for category, why in candidates:
-        target = _local_target(category, subdirs, own)
-        if target is not None:
-            return category, target, why
-    return None
+    category_for_folder = lru_cache(maxsize=1024)(partial(folder_category, own=own))
+    target_for = cache(partial(_local_target, subdirs=subdirs, own=own))
+
+    def route(folder_path: str, folder_type: str, name: str) -> tuple[str, str, str] | None:
+        if not subdirs:
+            return None
+        if (category := category_for_folder(folder_path)) is not None:
+            why = "folder name"
+        elif (category := FOLDER_TYPES.get(folder_type.casefold())) is not None:
+            why = "Stud.IP folder type"
+        elif (category := file_category(name, own)) is not None:
+            why = "file name"
+        else:
+            return None
+        target = target_for(category)
+        return (category, target, why) if target is not None else None
+
+    return route
 
 
 def local_category_dirs(
@@ -452,18 +456,18 @@ def suggest_rules(
     taken = set(existing_ids or ())
     suggestions: list[Suggestion] = []
 
-    # Each file is classified by the first folder on its path (up to 3 levels)
+    # Each file is classified by the first folder on its path
     # whose name reveals a category: "Material/Folien/x.pdf" -> "Material/Folien".
     by_prefix: Counter[str] = Counter()
-    for f in files:
-        parts = [p for p in f.folder_path.split("/") if p]
+    for folder_path, count in Counter(f.folder_path for f in files).items():
+        parts = [part for part in folder_path.split("/") if part]
         for depth in range(1, len(parts) + 1):
             if _category(parts[depth - 1], own) is not None:
-                by_prefix["/".join(parts[:depth])] += 1
+                by_prefix["/".join(parts[:depth])] += count
                 break
         else:
             if parts:  # may still join a classified series of session folders
-                by_prefix[parts[0]] += 1
+                by_prefix[parts[0]] += count
 
     # Per-session folders ("01. Sitzung am 04.11.30 ...") collapse into one pattern.
     members: dict[str, list[str]] = {}
@@ -480,13 +484,13 @@ def suggest_rules(
         if category is not None:
             grouped[pattern] = (category, sum(by_prefix[n] for n in names), names)
 
+    route_automatically = auto_router(subdirs, own)
     for pattern, (category, count, names) in grouped.items():
         target = _local_target(category, subdirs, own)
         if target is None:
             continue
         if auto and all(
-            (hit := auto_route(n, "", "", subdirs, own)) is not None and hit[1] == target
-            for n in names
+            (hit := route_automatically(n, "", "")) is not None and hit[1] == target for n in names
         ):
             continue  # automatic sorting does this already
         rule_id = _unique(f"{category}-{_slug(pattern.strip('*').rpartition('/')[2])}", taken)
@@ -502,9 +506,10 @@ def suggest_rules(
 
     if not by_name:
         return suggestions
-    root_files = [f for f in files if not f.folder_path]
-    by_category: dict[str, int] = Counter(
-        c for f in root_files if (c := file_category(f.name, own)) is not None
+    by_category = Counter(
+        category
+        for file in files
+        if not file.folder_path and (category := file_category(file.name, own)) is not None
     )
     keywords = REMOTE_KEYWORDS
     # Rules apply in order: the same order as the classifier (exams before solutions

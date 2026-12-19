@@ -9,7 +9,6 @@ from .common import NEW_FOLDER as NEW_FOLDER
 from .common import NO_MERGE as NO_MERGE
 from .common import RUNNABLE as RUNNABLE
 from .common import View as View
-from .common import _names as _names
 from .common import clip as clip
 from .common import is_default_routed as is_default_routed
 from .common import plan_summary as plan_summary
