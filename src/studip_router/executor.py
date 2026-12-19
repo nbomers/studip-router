@@ -48,6 +48,7 @@ def execute(
     on_progress: Callable[[Action], None] | None = None,
     pdf_password: str | None = None,
     on_failed: Callable[[Action, str], None] | None = None,
+    on_start: Callable[[Action], None] | None = None,
 ) -> Outcome:
     """Apply ``plan``. With ``pdf_password``, new files of the course that are PDFs
     locked with exactly this password are stored without it.
@@ -62,6 +63,8 @@ def execute(
     for action in plan.actions:
         if action.kind in (Kind.SKIP, Kind.ERROR):
             continue
+        if on_start:
+            on_start(action)
         try:
             _apply(action, state, download, run_id, plan.max_bytes, plan.course_dir)
             if pdf_password and action.kind in UNLOCKS:
@@ -281,6 +284,8 @@ def _apply(
         assert previous is not None
         log.info("%s: content unchanged on Stud.IP, nothing written", file.name)
         action.kind = Kind.REFRESH
+        action.dest = Path(previous.local_path)
+        action.version = previous.version
         action.note = "same content as before, nothing written"
         _save(
             state,
@@ -509,6 +514,9 @@ def _record(
         description=file.description,
         content_id=file.content_id,
         local_sha256=local_sha,
+        synced_at=(
+            previous.synced_at if previous and action.kind in (Kind.REFRESH, Kind.MOVE) else ""
+        ),
         folder_type=file.folder_type,
     )
 

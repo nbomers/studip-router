@@ -18,7 +18,7 @@ from rich.text import Text
 from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.containers import Vertical, VerticalScroll
 from textual.message import Message
 from textual.screen import Screen
 from textual.widget import Widget
@@ -29,7 +29,7 @@ from ..api import normalize_base_url
 from ..config import Config, ConfigError
 from ..config_edit import get_value, open_in_editor, set_value
 from ..report import esc
-from .widgets import ConfirmScreen, TextScreen
+from .widgets import ActionBar, ConfirmScreen, TextScreen
 
 THEMES = [
     "tokyo-night",
@@ -538,10 +538,10 @@ class SettingsScreen(Screen):
         Binding("k,up", "app.focus_previous", "Up", show=False),
         Binding("h,left", "change(-1)", "← change"),
         Binding("l,right", "change(1)", "→"),
-        Binding("e", "edit", "Edit config file"),
-        Binding("u", "undo", "Undo setting"),
-        Binding("L", "login", "Log in"),
-        Binding("O", "logout", "Log out"),
+        Binding("e", "edit", "Edit config file", show=False),
+        Binding("u", "undo", "Undo setting", show=False),
+        Binding("L", "login", "Log in", show=False),
+        Binding("O", "logout", "Log out", show=False),
     ]
 
     def __init__(self) -> None:
@@ -551,10 +551,10 @@ class SettingsScreen(Screen):
     def compose(self) -> ComposeResult:
         cfg: Config = self.app.cfg  # type: ignore[attr-defined]
         yield Static(
-            " [b]Settings[/b]  [dim]←/→ or click to change · ↑/↓ move · saved at once[/dim]",
+            " [b]Settings[/b]  [dim]←/→ change · ↑/↓ move · saved at once[/dim]",
             classes="view-title",
         )
-        with Horizontal(classes="action-bar"):
+        with ActionBar(classes="action-bar"):
             yield Button("Log in (L)", id="btn-login")
             yield Button("Log out (O)", id="btn-logout")
             yield Button("Undo (u)", id="btn-undo")
@@ -623,14 +623,14 @@ class SettingsScreen(Screen):
         if cfg is None:
             return
         if os.environ.get("STUDIP_ROUTER_PASSWORD"):
-            state = "[green]● password from environment[/green]"
+            state = "[b]● password from environment[/b]"
         elif auth.has_password(cfg.base_url, cfg.username):
-            state = "[green]● password stored[/green]"
+            state = "[b]● password stored[/b]"
         else:
             state = "[yellow]○ not logged in[/yellow]"
         self.query_one("#account", Static).update(
             f"  [b]account[/b]   {esc(cfg.username)} @ {esc(cfg.base_url.split('//')[-1])}"
-            f"   {state}"
+            f"\n            {state}"
         )
 
     def action_change(self, step: int) -> None:
@@ -658,7 +658,17 @@ class SettingsScreen(Screen):
                 if ok:
                     self._save(row, value)
 
-            self.app.push_screen(ConfirmScreen(question, detail), confirmed)
+            labels = (
+                {
+                    "yes": "Replace older version",
+                    "no": "Keep both" if row.value == "version" else "Cancel",
+                }
+                if value == "overwrite"
+                else {}
+            )
+            self.app.push_screen(
+                ConfirmScreen(question, detail, default=False, **labels), confirmed
+            )
             return
         self._save(row, value)
 

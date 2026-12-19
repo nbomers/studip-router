@@ -54,7 +54,7 @@ class Move:
     course_dir: Path | None = None
 
 
-def _remote_from(record: FileRecord) -> RemoteFile:
+def remote_from_record(record: FileRecord) -> RemoteFile:
     return RemoteFile(
         id=record.file_id,
         course_id=record.course_id,
@@ -85,7 +85,7 @@ def plan_reorganize(cfg: Config, state: State, course_id: str | None = None) -> 
             if extracted_instead(src):
                 continue  # only its extracted folder is left; that one is the user's
             try:
-                route = route_file(_remote_from(record))
+                route = route_file(remote_from_record(record))
             except RenameError as exc:
                 moves.append(Move(record, src, src, None, False, str(exc), course_dir))
                 continue

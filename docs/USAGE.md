@@ -32,7 +32,7 @@ whether its line is shown or not:
 | Key | | Key | |
 |---|---|---|---|
 | `s` | **Sync now** (summary → confirm) | `r` | Rules: suggestions, test a file name |
-| `p` | Preview every file and its target | `o` | Reorganize synced files (`u` undo) |
+| `p` | Preview pending changes and targets | `o` | Reorganize synced files (`u` undo) |
 | `w` | What's new: open / reveal / preview | `m` | Merge slides: pick the folder, one PDF |
 | `a` | Announcements | `t` | Dates: changes and exams |
 | `c` | Courses: sync on/off, choose folders | `,` | Settings |
@@ -53,10 +53,10 @@ counted with their reason (`v` shows them).
 Right the settings — saved immediately, comments in the config file are kept.</sub>
 
 <details>
-<summary><b>More screenshots</b>: rule suggestions, courses, sync</summary>
+<summary><b>More screenshots</b>: default folders, courses, sync</summary>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/nbomers/studip-router/main/docs/screenshots/rule-suggestions.svg" width="49%" alt="Rules screen: no rule needed where automatic sorting already works; folders whose files land in the default folder are listed">
+  <img src="https://raw.githubusercontent.com/nbomers/studip-router/main/docs/screenshots/rule-suggestions.svg" width="49%" alt="Rules screen with saved files in default folders">
   <img src="https://raw.githubusercontent.com/nbomers/studip-router/main/docs/screenshots/courses.svg" width="49%" alt="Course list with sync status">
 </p>
 <p align="center">

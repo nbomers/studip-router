@@ -61,6 +61,14 @@ class SyncPlan:
     warnings: list[str] = field(default_factory=list)
     closed: list[str] = field(default_factory=list)  # courses whose files are closed to you
 
+    @property
+    def unavailable(self) -> int:
+        return len(self.errors) + len(self.closed) + len(self.missing)
+
+    @property
+    def planning_errors(self) -> int:
+        return sum(a.kind is Kind.ERROR for p in self.plans for a in p.actions)
+
 
 def _norm_semester(title: str) -> str:
     t = title.strip().lower()
@@ -251,6 +259,10 @@ class RunResult:
     merges: list[MergeOutcome] = field(default_factory=list)
     interrupted: bool = False
 
+    @property
+    def merge_errors(self) -> int:
+        return sum(m.reason.startswith("failed:") for m in self.merges)
+
     def new_by_course(self, sync_plan: SyncPlan) -> dict[str, int]:
         names = {p.course.id: p.course.name or p.course.target for p in sync_plan.plans}
         counts: dict[str, int] = {}
@@ -269,6 +281,7 @@ def execute_plan(
     on_progress: Callable[[Action], None] | None = None,
     on_course: Callable[[CoursePlan], None] | None = None,
     on_failed: Callable[[Action, str], None] | None = None,
+    on_start: Callable[[Action], None] | None = None,
 ) -> RunResult:
     """Execute all course plans, then regenerate merged slide PDFs.
 
@@ -276,7 +289,9 @@ def execute_plan(
     syncs) fails fast with ``Locked`` instead of racing for the same files.
     """
     with exclusive_lock(paths.lock_file()):
-        return _execute_locked(sync_plan, cfg, state, client, on_progress, on_course, on_failed)
+        return _execute_locked(
+            sync_plan, cfg, state, client, on_progress, on_course, on_failed, on_start
+        )
 
 
 def _execute_locked(
@@ -287,6 +302,7 @@ def _execute_locked(
     on_progress: Callable[[Action], None] | None,
     on_course: Callable[[CoursePlan], None] | None,
     on_failed: Callable[[Action, str], None] | None = None,
+    on_start: Callable[[Action], None] | None = None,
 ) -> RunResult:
     run_id = state.start_run("sync")
     result = RunResult(Outcome())
@@ -302,7 +318,7 @@ def _execute_locked(
                     plan.course.id, base_url=cfg.base_url, username=cfg.username
                 )
                 part = execute(
-                    plan, state, client.download, run_id, on_progress, password, on_failed
+                    plan, state, client.download, run_id, on_progress, password, on_failed, on_start
                 )
                 result.outcome.done += part.done
                 result.outcome.failed += part.failed
@@ -328,7 +344,9 @@ def _execute_locked(
         "adopted": sum(1 for a in result.outcome.done if a.kind is Kind.ADOPT),
         "failed": len(result.outcome.failed),
         "unlocked": len(result.outcome.unlocked),
-        "course_errors": len(sync_plan.errors),
+        "course_errors": sync_plan.unavailable,
+        "planning_errors": sync_plan.planning_errors,
+        "merge_errors": result.merge_errors,
     }
     state.finish_run(run_id, summary)
     return result

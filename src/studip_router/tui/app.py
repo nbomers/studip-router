@@ -29,7 +29,7 @@ from ..report import esc
 from ..semester import detect as detect_semester_change
 from ..state import State, StateError
 from ..sync import CourseStatus, list_courses, resolve_semester
-from .common import open_path
+from .common import WORDMARK, open_path, plural
 from .settings import THEMES, SettingsScreen
 from .setup import SetupScreen
 from .views import (
@@ -53,34 +53,44 @@ from .widgets import (
     use_light_colors,
 )
 
-LOGO = "[b]studip[/b][dim]·[/dim]router"
+# Terminal sketch of the open ring and dot in the Stud.IP favicon.
+# Keep the wordmark separate so it works without Braille glyph support.
+SIGNET = "⢀⣴⠶⠶⣦⡀\n⠿⠀⣿⣿⠀⣿\n⠀⠀⠀⣤⡾⠃"
 
 # key, title, description, factory. The first PRIMARY ones are always on the home
 # screen; the rest sit behind "More" (their keys work everywhere anyway).
 ACTIONS: list[tuple[str, str, str, Callable[[], Screen]]] = [
-    ("s", "Sync now", "get new files", lambda: SyncView(True)),
-    ("w", "What's new", "latest files", HistoryView),
+    ("s", "Sync now", "confirm and download", lambda: SyncView(True)),
+    ("p", "Preview", "check files before syncing", SyncView),
+    ("w", "What's new", "find and open saved files", HistoryView),
+    ("c", "Courses", "choose what to sync", CoursesView),
     ("a", "Announcements", "course news", NewsView),
     ("t", "Dates", "changes, exams", DatesView),
-    ("c", "Courses", "what to sync", CoursesView),
-    ("p", "Preview", "where files would go", SyncView),
     ("r", "Rules", "sort files your way", RulesView),
     ("o", "Reorganize", "move to new folders", ReorganizeView),
-    ("n", "New semester", "new folders, archive old courses", SemesterView),
+    ("n", "New semester", "set up or archive courses", SemesterView),
     ("m", "Merge slides", "all slides in one PDF", MergeView),
     ("comma", "Settings", "options, account", SettingsScreen),
     ("d", "Doctor", "check the setup", DoctorView),
 ]
-PRIMARY = {"s", "w", "a", "t", "c"}
-NEEDS_LOGIN = {"s", "p", "a", "c", "r", "t", "n"}
-KEY_LABEL = {"comma": ","}
+PRIMARY = {"s", "p", "w", "a", "t", "c"}
+NEEDS_LOGIN = {"s", "p", "a", "c", "t", "n"}
+KEY_LABEL = {"comma": ",", "more": "+"}
 
 
 def _summary(summary: dict) -> str:
     parts = []
     for key, label in (("new", "new"), ("failed", "failed"), ("course_errors", "course errors")):
         if summary.get(key):
-            parts.append(f"{summary[key]} {label}")
+            parts.append(
+                f"{summary[key]} {label.removesuffix('s') if summary[key] == 1 else label}"
+            )
+    if summary.get("aborted"):
+        parts.append("aborted")
+    if summary.get("merge_errors"):
+        parts.append("slide merge failed")
+    if summary.get("planning_errors"):
+        parts.append("incomplete preview")
     if summary.get("interrupted"):
         parts.append("interrupted")
     return " · ".join(parts) or ("nothing new" if summary else "")
@@ -117,15 +127,16 @@ def _to_ui(app: App, callback: Callable[..., object], *args: object, **kwargs: o
 
 
 class HomeScreen(Screen):
-    """One suggested next step, five everyday actions, the rest behind "More"."""
+    """One suggested next step, six everyday actions, the rest behind "More"."""
 
     BINDINGS: ClassVar = [
         *[
             Binding(key, f"run('{key}')", title, show=key == "comma")
             for key, title, _, _ in ACTIONS
         ],
-        Binding("f", "open_folder", "Open folder"),
-        Binding("plus", "toggle_more", "More"),
+        Binding("f", "open_folder", "Folder"),
+        Binding("plus", "toggle_more", show=False),
+        Binding("escape", "collapse", show=False),
         Binding("j", "move(1)", show=False),
         Binding("k", "move(-1)", show=False),
         Binding("question_mark", "help", "Help"),
@@ -136,24 +147,31 @@ class HomeScreen(Screen):
     def __init__(self) -> None:
         super().__init__()
         self.more = False
+        self._has_selection = False
+        self._facts: list[str] = []
         self._next: tuple[str, str] = ("", "")
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="top"):
-            yield Static(LOGO, id="logo")
+            yield Static(SIGNET, id="signet")
+            yield Static(WORDMARK, id="logo")
             yield Static(id="who")
-        yield Static(id="next", classes="card")
         yield Static(id="facts")
+        yield Static(id="next", classes="card")
         yield OptionList(id="actions")
         yield Footer()
 
     @staticmethod
-    def _option(key: str, title: str, description: str, dim: bool = False) -> Option:
+    def _option(key: str, title: str, description: str) -> Option:
         text = Text(no_wrap=True, overflow="ellipsis")  # narrow terminals: cut, never wrap
-        text.append(f" {KEY_LABEL.get(key, key):>2}  ", style="bold dim" if dim else "bold")
-        text.append(f"{title:<15} ", style="dim" if dim else "")
-        text.append(description, style="dim")
+        text.append(f" {KEY_LABEL.get(key, key):>2}  ", style="bold")
+        text.append(f"{title:<15} ", style="bold")
+        text.append(description)
         return Option(text, id=key)
+
+    def on_key(self, event) -> None:
+        if event.key in ("up", "down", "j", "k", "home", "end", "pageup", "pagedown"):
+            self._has_selection = True
 
     def _fill_actions(self, next_key: str = "", next_label: str = "") -> None:
         self._next = (next_key, next_label)
@@ -163,32 +181,35 @@ class HomeScreen(Screen):
         # arrives and the list changes, Enter must still do what was shown.
         previous_id = (  # row 0 is the suggestion: the default, not a choice to keep
             actions.get_option_at_index(highlighted).id
-            if highlighted and highlighted < actions.option_count
+            if highlighted is not None
+            and highlighted < actions.option_count
+            and (highlighted or self._has_selection)
             else None
         )
+        actions.set_class(self.more, "expanded")
+        actions.border_title = "All actions" if self.more else "Quick actions"
+        actions.border_subtitle = "Esc  Collapse" if self.more else "↑ ↓  Select   Enter  Open"
         actions.clear_options()
         if next_key:
             text = Text(no_wrap=True, overflow="ellipsis")
             text.append(" ↵  ", style="bold")
+            # In compact mode the highlighted row also explains why it is suggested.
+            if next_key == "c" and self.query_one("#next").display:
+                next_label = "Review courses"
             text.append(next_label, style="bold")
             actions.add_option(Option(text, id=f"next:{next_key}"))
             actions.add_option(None)
         actions.add_options([self._option(*a[:3]) for a in ACTIONS if a[0] in PRIMARY])
         if self.more:
             actions.add_option(None)
-            actions.add_options(
-                [self._option(*a[:3], dim=True) for a in ACTIONS if a[0] not in PRIMARY]
-            )
-            actions.add_option(Option(Text("  +  Fewer", style="dim"), id="more"))
+            actions.add_options([self._option(*a[:3]) for a in ACTIONS if a[0] not in PRIMARY])
+            actions.add_option(self._option("more", "Show less", "back to quick actions"))
         else:
-            hidden = "preview, rules, merge, settings …"
-            text = Text(no_wrap=True, overflow="ellipsis")
-            text.append("  +  ", style="bold")
-            text.append(f"{'More':<15} ")
-            text.append(hidden, style="dim")
-            actions.add_option(Option(text, id="more"))
+            actions.add_option(self._option("more", "More", "rules, slides, settings …"))
         ids = [actions.get_option_at_index(i).id for i in range(actions.option_count)]
-        if previous_id is not None and not previous_id.startswith("next:") and previous_id in ids:
+        if previous_id and previous_id.startswith("next:") and previous_id not in ids:
+            previous_id = previous_id.removeprefix("next:")
+        if previous_id is not None and previous_id in ids:
             actions.highlighted = ids.index(previous_id)
         else:
             actions.highlighted = 0  # the suggested step, also when it changed
@@ -205,35 +226,50 @@ class HomeScreen(Screen):
 
     def on_resize(self) -> None:
         compact = self.size.height < self.COMPACT_HEIGHT
-        self.query_one("#next").display = not compact
-        self.query_one("#top").styles.height = 2 if compact else 3
+        self._show_facts()
+        card = self.query_one("#next")
+        if card.display == compact:
+            card.display = not compact
+            self._fill_actions(*self._next)
+        self.query_one("#signet").display = not compact and self.size.width >= 64
+        self.query_one("#top").styles.height = 1 if compact else 3
+        self.query_one("#actions").styles.margin = (0, 2) if compact else (1, 2)
 
     def refresh_status(self) -> None:
         app: StudipRouterApp = self.app  # type: ignore[assignment]
         cfg = app.cfg
-        self.query_one("#next", Static).border_title = "next step"
         if cfg is None:
-            self.query_one("#who", Static).update(f"[red]config problem[/red]  v{__version__}")
+            self.query_one("#who", Static).update(f"Config problem  v{__version__}")
             self.query_one("#next", Static).update(
                 f"[red]The config file has a problem.[/red]\n[dim]{esc(app.config_error[:200])}"
                 "[/dim]"
             )
-            self.query_one("#facts", Static).update("")
+            self._facts = []
+            self._show_facts()
             self._fill_actions("e", "Open the config file")
             return
         logged_in = auth.has_password(cfg.base_url, cfg.username)
-        profile = f" · profile {esc(paths.profile())}" if paths.profile() else ""
-        self.query_one("#who", Static).update(
-            f"{esc(cfg.username)} @ {esc(cfg.base_url.split('//')[-1])}{profile}"
-            f"  [dim]v{__version__}[/dim]"
+        profile = f" · profile {paths.profile()}" if paths.profile() else ""
+        account = Text(
+            f"{cfg.username} @ {cfg.base_url.split('//')[-1]}{profile}",
+            no_wrap=True,
+            overflow="ellipsis",
         )
+        account.append(f"  v{__version__}", style="dim")
+        self.query_one("#who", Static).update(account)
         state_error = ""
-        last = None
+        last = successful = None
         tracked = default_routed = failed = 0
         try:
             with State(paths.state_db()) as state:
-                last = state.last_run()
-                tracked, default_routed = state.file_counts()
+                last = state.last_sync()
+                successful = state.last_sync(successful=True)
+                tracked, _ = state.file_counts()
+                default_routed = sum(
+                    1
+                    for r in state.default_routed()
+                    if (c := cfg.courses.get(r.course_id)) and not c.exclude
+                )
                 failed = state.pending_failures()
         except StateError as exc:
             state_error = str(exc)
@@ -245,8 +281,10 @@ class HomeScreen(Screen):
         active = sum(1 for c in cfg.courses.values() if not c.exclude)
         if not to_move:  # the moves of the update are done: later ones are your rules'
             app.updated_from = None
-        self._local = {
+        self._local: dict = {
             "never": last is None,
+            "incomplete": last is not None and last != successful,
+            "success": _ago(successful["finished_at"] if successful else None),
             "when": _ago(last["finished_at"] if last else None),
             "last": _summary(last_summary),
             "tracked": tracked,
@@ -317,17 +355,19 @@ class HomeScreen(Screen):
             )
         elif not local["logged_in"]:
             steps.append(("Log in to Stud.IP to get started.", "login", "Log in"))
+        if local.get("incomplete") and not local["course_errors"] and not local["failed"]:
+            steps.append(("Last sync incomplete.", "p", "Review incomplete sync"))
         if local["course_errors"]:
             steps.append(
                 (
-                    f"[red]{local['course_errors']} course(s) could not be read last time.[/red]",
+                    f"! {plural(local['course_errors'], 'course')} unavailable last time.",
                     "p",
                     "See what is wrong",
                 )
             )
         if local["failed"]:
             steps.append(
-                (f"[red][b]{local['failed']}[/b] file(s) failed last time.[/red]", "s", "Try again")
+                (f"! {plural(local['failed'], 'file')} failed last time.", "s", "Try again")
             )
         change = remote.get("semester") if remote else None
         if change:
@@ -349,9 +389,9 @@ class HomeScreen(Screen):
             n = remote["new_courses"]
             steps.append(
                 (
-                    f"[yellow]{n} new course{'s' if n != 1 else ''} on Stud.IP.[/yellow]",
+                    f"{plural(n, 'new course')} on Stud.IP.",
                     "c",
-                    "Choose whether to sync " + ("them" if n != 1 else "it"),
+                    f"{n} new course{'s' if n != 1 else ''} · Review courses",
                 )
             )
         if local["never"] and local["logged_in"]:
@@ -360,24 +400,25 @@ class HomeScreen(Screen):
             updated = self.app.updated_from  # type: ignore[attr-defined]
             steps.append(
                 (
-                    f"[yellow]{local['to_move']} synced file(s) belong in another folder now"
+                    f"[yellow]{plural(local['to_move'], 'file')} to reorganize"
                     + (f" (new in {__version__}, before: {esc(updated)})" if updated else "")
                     + ".[/yellow]",
                     "o",
-                    "Move them",
+                    "Review moves",
                 )
             )
         if local["default_routed"]:
             steps.append(
                 (
-                    f"[yellow]{local['default_routed']} file(s) landed in "
-                    f"{esc(local['default_folder'])}.[/yellow]",
+                    f"{plural(local['default_routed'], 'file')} in default folders.",
                     "r",
-                    "Sort them with rules",
+                    "Review files in default folders",
                 )
             )
         if remote and remote.get("unread"):
-            steps.append((f"[b]{remote['unread']}[/b] unread announcement(s).", "a", "Read them"))
+            steps.append(
+                (f"{plural(remote['unread'], 'unread announcement')}.", "a", "Read announcements")
+            )
         return steps
 
     def _show_status(self, remote: dict | None) -> None:
@@ -387,26 +428,30 @@ class HomeScreen(Screen):
         steps = self._steps(remote)
         if steps:
             message, key, label = steps[0]
-            rest = [m for m, _, _ in steps[1:3]]
+            rest = [m for m, k, _ in steps[1:] if k != "a" and not (k == "s" and local["never"])][
+                :2
+            ]
         else:
             message, key, label = (
-                f"[green]✓ [b]All good.[/b][/green] Last sync [b]{esc(local['when'])}[/b].",
+                f"✓ Last sync [b]{esc(local['when'])}[/b].",
                 "s",
                 "Sync now",
             )
             rest = []
-        body = message  # the action itself is the highlighted line below
+        body = f"[b]Next[/b]   {message}"
         if rest:
-            body += "\n[dim]then: " + " · ".join(rest) + "[/dim]"
+            body += "\nAlso   " + " · ".join(rest)
         self.query_one("#next", Static).update(body)
         self._fill_actions(key, label)
 
-        facts = [f"last sync [b]{esc(local['when'])}[/b]"]
+        facts = [f"Last sync [b]{esc(local['when'])}[/b]" if not local["never"] else "No sync yet"]
         if local["last"]:
             facts[0] += f" [dim]({esc(local['last'])})[/dim]"
+        if local.get("incomplete"):
+            facts.append(f"last success {esc(local['success'])}")
         facts.append(
-            f"[b]{local['tracked']}[/b] files in [b]{local['courses']}[/b] "
-            f"course{'s' if local['courses'] != 1 else ''}"
+            f"{plural(local['courses'], 'active course')} · "
+            f"{plural(local['tracked'], 'file')} in history"
         )
         if remote is not None and remote.get("offline"):
             facts.append("[yellow]Stud.IP not reachable[/yellow] [dim](tried again in 1 min)[/dim]")
@@ -416,7 +461,16 @@ class HomeScreen(Screen):
             facts.append(
                 f"[cyan]{esc(remote['newer'])} available[/cyan] [dim](update studip-router)[/dim]"
             )
-        self.query_one("#facts", Static).update("  ·  ".join(facts))
+        self._facts = facts
+        self._show_facts()
+
+    def _show_facts(self) -> None:
+        facts = self._facts
+        if len(facts) > 1 and self.size.width < 74:
+            text = facts[0] + "\n" + " · ".join(facts[1:])
+        else:
+            text = "  ·  ".join(facts)
+        self.query_one("#facts", Static).update(text)
 
     def load_remote_status(self) -> None:
         # A daemon thread instead of a worker: quitting must never wait for a slow
@@ -515,9 +569,18 @@ class HomeScreen(Screen):
             return
         self.action_run(option_id.removeprefix("next:"))
 
+    def action_collapse(self) -> None:
+        if self.more:
+            self.action_toggle_more()
+            self.query_one("#actions", OptionList).highlighted = 0
+
     def action_toggle_more(self) -> None:
         self.more = not self.more
         self._fill_actions(*self._next)
+        actions = self.query_one(OptionList)
+        first = next(a[0] for a in ACTIONS if a[0] not in PRIMARY)
+        actions.highlighted = actions.get_option_index(first if self.more else "more")
+        actions.scroll_to_highlight()
 
     def action_open_folder(self) -> None:
         cfg = self.app.cfg  # type: ignore[attr-defined]
@@ -558,14 +621,19 @@ class StudipRouterApp(App):
     TITLE = "studip-router"
     CSS = """
     Screen { background: $background; }
-    #top { height: 3; padding: 1 2 0 2; }
-    #logo { width: 1fr; color: $accent; }
-    #who { width: auto; color: $text-muted; }
-    #next { height: auto; min-height: 3; border: round $accent; padding: 0 1; margin: 1 2 0 2;
-            border-title-color: $accent; border-title-style: bold; }
-    #facts { height: auto; padding: 0 3; margin-top: 1; color: $text-muted; }
-    #actions { height: 1fr; margin: 1 2; border: round $accent 50%; padding: 0 1; }
-    #actions:focus { border: round $accent; }
+    #top { height: 3; padding: 0 2; }
+    #top, SetupScreen #welcome { background: #203f75; color: #ffffff; }
+    #signet { width: 8; height: 3; }
+    #logo { width: auto; height: 100%; content-align: left middle; }
+    #who { width: 1fr; height: 100%; content-align: right middle; text-align: right;
+           padding-left: 1; color: #e0ebff; }
+    HomeScreen #next { height: auto; border-left: thick $primary; padding: 1 1;
+            background: $primary 12%; margin: 1 2 0 2; }
+    #facts { height: auto; padding: 0 3; margin-top: 1; color: $text; }
+    #actions { height: 1fr; max-height: 11; margin: 1 2; border: round $primary 50%;
+            padding: 0 1; border-title-style: bold; border-subtitle-color: $text; }
+    #actions.expanded { max-height: 18; }
+    #actions:focus { border: round $primary; }
     .view-title {
         background: $accent 20%;
         color: $text;
@@ -573,9 +641,20 @@ class StudipRouterApp(App):
         height: auto;
         min-height: 1;
     }
-    .status { padding: 1 2; height: auto; }
+    .status { padding: 0 2; margin: 1 0; height: auto; max-height: 36vh; overflow-y: auto; }
+    RulesView TabbedContent, RulesView ContentSwitcher, RulesView TabPane { height: 1fr; }
+    #rule-list-scroll { height: auto; max-height: 5; }
+    SetupScreen .status, #test-result { max-height: 100vh; }
+    SetupScreen .form { height: 1fr; padding: 0 2; }
+    SetupScreen .form Label { width: 100%; height: auto; margin: 0; }
+    SetupScreen #step1 Input { height: 3; }
+    SetupScreen .form .buttons Button { height: 1; border: none; }
+    SetupScreen .buttons { margin: 0 1; }
+    SetupScreen .buttons Button { min-width: 8; margin-left: 1; }
+    #root-choices { height: auto; max-height: 6; }
+
     .action-bar { height: auto; padding: 0 2 1 2; }
-    .action-bar Button { height: 1; border: none; padding: 0 2; margin-right: 1; min-width: 8; }
+    .action-bar Button { height: 1; border: none; padding: 0 1; margin-right: 1; min-width: 6; }
     .section { padding: 1 0 0 0; height: auto; }
     .section-title { color: $accent; text-style: bold; padding: 1 2 0 2; height: auto; }
     DataTable { height: 1fr; }
@@ -598,14 +677,18 @@ class StudipRouterApp(App):
               background: $surface; }
     .dialog OptionList { height: auto; max-height: 20; }
     #help-scroll, #detail-scroll { height: auto; max-height: 24; }
-    #confirm-scroll { height: auto; max-height: 16; margin-bottom: 1; }
+    ConfirmScreen .dialog { padding: 1; max-height: 96%; }
+    ConfirmScreen .buttons Button { min-width: 6; margin-left: 1; padding: 0 1; }
+    ConfirmScreen .question { margin-bottom: 0; }
+    #confirm-scroll { height: auto; max-height: 36vh; }
+    #detail-scroll { max-height: 48vh; }
     .help { width: 76; max-width: 100%; }
     .news-narrow #news-list { width: 100%; }
     .news-narrow #news-body { width: 100%; }
     #plan-filter { height: 3; }
     .question { text-style: bold; margin-bottom: 1; }
     .detail { color: $text-muted; margin-bottom: 1; }
-    #confirm-scroll .detail { margin-bottom: 0; }
+    #confirm-scroll .detail { margin-bottom: 0; color: $text; }
     .buttons { height: auto; align-horizontal: right; margin-top: 1; }
     .switch-row { height: auto; margin-top: 1; }
     .switch-label { width: 1fr; padding: 1 1 0 1; }
@@ -696,6 +779,8 @@ class StudipRouterApp(App):
     def action_open_settings(self) -> None:
         """Settings from every screen (","); never stacked twice."""
         if isinstance(self.screen, SettingsScreen):
+            return
+        if isinstance(self.screen, SyncView) and self.screen.running:
             return
         self.open_action("comma")
 

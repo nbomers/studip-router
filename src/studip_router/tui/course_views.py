@@ -9,7 +9,6 @@ from rich.text import Text
 from textual import on, work
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal
 from textual.widgets import (
     Button,
     DataTable,
@@ -39,6 +38,7 @@ from ..wizard import (
 )
 from .common import EXCLUDE, NEW_FOLDER, View, backup_name, clip, open_path, plural
 from .widgets import (
+    ActionBar,
     ChoiceScreen,
     ConfirmScreen,
     TextScreen,
@@ -48,14 +48,14 @@ from .widgets import (
 
 class CoursesView(View):
     TITLE = "Courses"
-    HINT = "Enter folder · Space on/off · f open folder · a all semesters · x remove gone"
+    HINT = "Choose which courses to sync"
     BINDINGS: ClassVar = [
         *View.BINDINGS,
-        Binding("space", "toggle_course", "On/off"),
-        Binding("enter", "choose_folder", "Folder"),
+        Binding("space", "toggle_course", "On/off", show=False),
+        Binding("enter", "choose_folder", "Folder", show=False),
         Binding("f", "open_folder", "Open folder", show=False),
         Binding("a", "toggle_all_semesters", "All semesters"),
-        Binding("x", "remove_course", "Remove"),
+        Binding("x", "remove_course", "Remove", show=False),
         Binding("ctrl+r", "refresh", "Refresh", show=False),
     ]
 
@@ -70,10 +70,11 @@ class CoursesView(View):
     def compose(self) -> ComposeResult:
         yield from self.compose_header()
         yield Static("Loading…", id="status", classes="status")
-        with Horizontal(classes="action-bar"):
-            yield Button("Choose folder (Enter)", variant="primary", id="btn-folder")
-            yield Button("On / off (Space)", id="btn-toggle")
+        with ActionBar(classes="action-bar"):
+            yield Button("Folder (Enter)", variant="primary", id="btn-folder")
+            yield Button("Toggle (Space)", id="btn-toggle")
             yield Button("Open folder (f)", id="btn-open")
+            yield Button("Remove missing course (x)", id="btn-remove", disabled=True)
             yield Button("All semesters (a)", id="btn-all")
             yield Button("Refresh", id="btn-refresh")
         yield DataTable(id="courses", cursor_type="row", zebra_stripes=True)
@@ -107,6 +108,16 @@ class CoursesView(View):
     @on(Button.Pressed, "#btn-refresh")
     def _btn_refresh(self) -> None:
         self.action_refresh()
+
+    @on(Button.Pressed, "#btn-remove")
+    def remove_missing(self) -> None:
+        self.action_remove_course()
+
+    @on(DataTable.RowHighlighted)
+    def row_changed(self) -> None:
+        self.query_one("#btn-remove", Button).disabled = self._selected_missing() is None
+        for button in self.query("#btn-toggle, #btn-folder"):
+            button.disabled = self._selected() is None
 
     def after_login(self) -> None:
         self.action_refresh()
@@ -158,7 +169,7 @@ class CoursesView(View):
         cursor = table.cursor_row
         table.clear()
         marks = {
-            CourseStatus.ACTIVE: Text("● on", style="green"),
+            CourseStatus.ACTIVE: Text("● on", style="bold"),
             CourseStatus.EXCLUDED: Text("○ off", style="dim"),
             CourseStatus.UNCONFIGURED: Text("+ new", style="yellow"),
         }
@@ -168,15 +179,20 @@ class CoursesView(View):
             table.add_row(
                 marks[e.status],
                 Text(
-                    clip(e.course.title, 48),
+                    clip(e.course.title, max(14, min(48, self.size.width // 3))),
                     style="bold"
                     if is_new
                     else (
                         "dim" if e.status is CourseStatus.EXCLUDED else course_color(e.course.id)
                     ),
                 ),
-                Text(e.course.semester_title, style="dim"),
-                Text(clip(folder, 32)) if folder else Text("Enter: choose", style="yellow dim"),
+                Text(
+                    clip(e.course.semester_title, max(8, min(20, self.size.width // 5))),
+                    style="dim",
+                ),
+                Text(clip(folder, max(12, min(32, self.size.width // 4))))
+                if folder
+                else Text("Enter: choose", style="yellow dim"),
             )
         for c in self.missing:
             table.add_row(
@@ -193,16 +209,17 @@ class CoursesView(View):
         )
         on = sum(1 for e in entries if e.status is CourseStatus.ACTIVE)
         new = sum(1 for e in entries if e.status is CourseStatus.UNCONFIGURED)
-        note = f"{plural(on, 'course')} synced [dim]of {len(entries)} · {esc(label)}[/dim]"
+        note = f"{plural(on, 'active course')} [dim]of {len(entries)} · {esc(label)}[/dim]"
         if new:
             note += f'\n[yellow][b]{new} new[/b][/yellow] - Enter: choose a folder or "don\'t sync"'
         if self.missing:
             note += (
-                f"\n[yellow][b]{len(self.missing)}[/b] set-up course(s) no longer on Stud.IP"
+                f"\n[yellow]{plural(len(self.missing), 'configured course')} no longer on Stud.IP"
                 "[/yellow] [dim](deleted, or you left them) - x removes one from the config,"
                 " your files stay[/dim]"
             )
         self.status(note)
+        self.row_changed()
 
     def _selected_missing(self) -> CourseConfig | None:
         index = self.query_one(DataTable).cursor_row - len(self.entries)
@@ -300,7 +317,7 @@ class CoursesView(View):
         if proposal:
             choices.append((proposal, f"{esc(proposal)}  [dim](suggested)[/dim]"))
         if new_folder not in folders:  # without a suggestion the safe choice comes first
-            choices.append((NEW_FOLDER, f"[green]+ new folder[/green] {esc(new_folder)}"))
+            choices.append((NEW_FOLDER, f"[b]+ new folder[/b] {esc(new_folder)}"))
         choices += [(f, esc(f)) for f in free if f != proposal]
         choices += [
             (f, f"[dim]{esc(f)}  (used by {esc(used[f])})[/dim]") for f in folders if f in used
@@ -359,8 +376,8 @@ class SemesterView(View):
     HINT = "Enter/Space changes the selected line · s applies everything"
     BINDINGS: ClassVar = [
         *View.BINDINGS,
-        Binding("s", "apply", "Apply"),
-        Binding("space,enter", "change_line", "Change"),
+        Binding("s", "apply", "Apply", show=False),
+        Binding("space,enter", "change_line", "Change", show=False),
         Binding("ctrl+r", "refresh", "Refresh", show=False),
     ]
 
@@ -375,7 +392,7 @@ class SemesterView(View):
     def compose(self) -> ComposeResult:
         yield from self.compose_header()
         yield Static("Loading…", id="status", classes="status")
-        with Horizontal(classes="action-bar"):
+        with ActionBar(classes="action-bar"):
             yield Button("Apply changes (s)", variant="primary", id="btn-apply")
             yield Button("Change row (Enter)", id="btn-change")
             yield Button("Refresh", id="btn-refresh")
@@ -427,7 +444,7 @@ class SemesterView(View):
             self.query_one("#btn-apply", Button).disabled = True
             self.query_one("#btn-change", Button).disabled = True
             self.status(
-                "[green]✓ No semester change to make.[/green] [dim]No set-up course has ended"
+                "[b]✓ No semester change to make.[/b] [dim]No set-up course has ended"
                 " and no new semester has started. New courses mid-semester: Courses (c).[/dim]"
             )
             return
@@ -453,7 +470,7 @@ class SemesterView(View):
         if change.new_courses:
             new_root = choices.new_root is not None and choices.new_root != change.root
             table.add_row(
-                Text("▸ new" if new_root else "▸ keep", style="green" if new_root else "dim"),
+                Text("▸ new" if new_root else "▸ keep", style="bold" if new_root else "dim"),
                 Text("Folder for the new courses", style="bold"),
                 Text(
                     display_path(self._root(), home)
@@ -464,7 +481,7 @@ class SemesterView(View):
         for course in change.new_courses:
             added = course.id in choices.add
             table.add_row(
-                Text("+ add" if added else "- skip", style="green" if added else "dim"),
+                Text("+ add" if added else "- skip", style="bold" if added else "dim"),
                 Text(clip(course.title, 48), style="bold" if added else "dim"),
                 Text(
                     f"→ {clip(choices.add[course.id], 30)}/ ({', '.join(change.subfolders)})"
@@ -478,9 +495,7 @@ class SemesterView(View):
             archived = old.config.id in choices.archive
             until = old.course.end_semester.title if old.course.end_semester else "?"
             table.add_row(
-                Text(
-                    "◼ archive" if archived else "● keep", style="yellow" if archived else "green"
-                ),
+                Text("◼ archive" if archived else "● keep", style="yellow" if archived else "bold"),
                 Text(clip(old.label, 48), style="dim" if archived else course_color(old.config.id)),
                 Text(
                     ("no longer synced, files stay" if archived else "keeps syncing")
@@ -622,8 +637,7 @@ class SemesterView(View):
             self.query_one("#btn-change", Button).disabled = True
             self.app.refresh_home(remote_changed=True)  # type: ignore[attr-defined]
             lines = [
-                f"[green]✓ Done.[/green] "
-                f"[dim]A backup of the config: {esc(backup_name(self.cfg))}[/dim]"
+                f"[b]✓ Done.[/b] [dim]A backup of the config: {esc(backup_name(self.cfg))}[/dim]"
             ]
             lines += [
                 f"[green]+[/green] {esc(display_path(p, Path.home()))}" for p in applied.created
