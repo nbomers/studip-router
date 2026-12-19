@@ -80,6 +80,11 @@ target = "Exercises"
 rename = "Exercise_{1:02}{ext}"
 ```
 
+For a single file, **Rules → Default folders → Only this file** writes
+`match = { file_id = "…" }`. This matches the exact Stud.IP file reference
+ID within the course. A different upload with the same name has a different
+ID. The rule editor can prefill the ID from a saved example.
+
 Test a rule without downloading anything (also in the UI under `r`):
 
 ```bash

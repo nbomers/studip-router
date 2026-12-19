@@ -594,12 +594,20 @@ def name_pattern(name: str) -> str | None:
 
 
 def rule_from_file(
-    course_rules: tuple[str, ...], file_folder: str, file_name: str, by: str, target: str
+    course_rules: tuple[str, ...],
+    file_folder: str,
+    file_name: str,
+    by: str,
+    target: str,
+    *,
+    file_id: str = "",
 ) -> dict:
-    """A rule for files like this one: ``by`` is "folder" (its Stud.IP folder) or
+    """Create a rule by "file" (only this ID), "folder" (its Stud.IP folder) or
     "name" (files named like it). ``course_rules`` are the ids already taken."""
     match: dict[str, str] = {}
-    if by == "folder":
+    if by == "file" and file_id:
+        match["file_id"] = file_id
+    elif by == "folder":
         if not file_folder:
             raise ValueError("the file is not in a Stud.IP folder")
         match["folder"] = glob_escape(nfc(file_folder))

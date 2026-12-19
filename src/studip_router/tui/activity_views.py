@@ -18,6 +18,7 @@ from textual.widgets import (
     Button,
     DataTable,
     Footer,
+    Input,
     OptionList,
     RichLog,
     Static,
@@ -32,8 +33,9 @@ from ..dates import check_dates, upcoming_exams
 from ..news import News, fetch_news, unread
 from ..report import esc
 from ..state import FileRecord, State, StateError
-from .common import DOCUMENTS, RUNNABLE, View, clip, open_path, plural, rel
+from .common import DOCUMENTS, RUNNABLE, View, clip, file_label, open_path, plural, rel
 from .widgets import (
+    ActionBar,
     ConfirmScreen,
     course_color,
 )
@@ -53,43 +55,82 @@ def _exam_countdown(start: datetime, now: datetime) -> str:
 
 class HistoryView(View):
     TITLE = "What's new"
-    HINT = (
-        "Enter open · f show in folder · Space preview · i never download"
-        if sys.platform == "darwin"
-        else "Enter open · f show in folder · i never download"
-    )
+    HINT = "Newest first"
+    SCOPES = ("All", "Active", "Archived")
+    PAGE = 300
     BINDINGS: ClassVar = [
-        *View.BINDINGS,
         Binding("f", "reveal", "Show in folder"),
         # before 0.4.2; o and r are Reorganize and Rules on the home screen
         Binding("o", "open", show=False),
         Binding("r", "reveal", show=False),
-        Binding("space", "preview", "Preview"),
-        Binding("i", "ignore", "Never download"),
+        Binding("space", "preview", "Preview" if sys.platform == "darwin" else "Open", show=False),
+        Binding("i", "ignore", show=False),
+        Binding("slash", "search", "Search", show=False),
+        Binding("escape,q", "back", "Back"),
+        Binding("g", "scope", "Courses", show=False),
+        Binding("left_square_bracket", "page(-1)", "Previous", show=False),
+        Binding("right_square_bracket", "page(1)", "Next", show=False),
     ]
 
     def __init__(self) -> None:
         super().__init__()
         self._records: dict[str, FileRecord] = {}
         self._ignored: set[str] = set()
+        self.scope = self.page = 0
+        self.has_next = False
 
     def compose(self) -> ComposeResult:
         yield from self.compose_header()
         yield Static(id="status", classes="status")
-        with Horizontal(classes="action-bar"):
-            yield Button("Open (Enter)", variant="primary", id="btn-open")
+        with ActionBar(classes="action-bar"):
+            yield Button(
+                "Open (Enter)" if sys.platform == "darwin" else "Open (Enter/Space)",
+                variant="primary",
+                id="btn-open",
+            )
             yield Button("Show in folder (f)", id="btn-reveal")
             if sys.platform == "darwin":
                 yield Button("Preview (Space)", id="btn-preview")
             yield Button("Never download (i)", id="btn-ignore")
+            yield Button("Courses (g)", id="btn-scope")
+            yield Button("Search (/)", id="btn-search")
+            yield Button("Previous page", id="btn-prev")
+            yield Button("Next page", id="btn-next")
+        field = Input(placeholder="Search file names and paths · Esc clears", id="history-filter")
+        field.display = False
+        yield field
         yield DataTable(id="history", cursor_type="row", zebra_stripes=True)
         yield Footer()
 
     def on_mount(self) -> None:
         table = self.query_one(DataTable)
-        table.add_columns("When", "Course", "File", "In")
         table.focus()
         self._load_rows()
+
+    @on(Button.Pressed, "#btn-search")
+    def action_search(self) -> None:
+        field = self.query_one(Input)
+        field.display = True
+        field.focus()
+
+    @on(Input.Changed)
+    def search_changed(self) -> None:
+        self.page = 0
+        self._load_rows()
+
+    @on(Input.Submitted)
+    def show_results(self) -> None:
+        if self._records:
+            self.query_one(DataTable).focus()
+
+    def action_back(self) -> None:
+        field = self.query_one(Input)
+        if field.display:
+            field.display = False
+            field.value = ""
+            self.query_one(DataTable).focus()
+        else:
+            self.app.pop_screen()
 
     @on(Button.Pressed, "#btn-open")
     def _btn_open(self) -> None:
@@ -107,21 +148,73 @@ class HistoryView(View):
     def _btn_ignore(self) -> None:
         self.action_ignore()
 
+    @on(Button.Pressed, "#btn-scope")
+    def action_scope(self) -> None:
+        self.scope = (self.scope + 1) % len(self.SCOPES)
+        self.page = 0
+        self._load_rows()
+
+    @on(Button.Pressed, "#btn-prev")
+    def previous_page(self) -> None:
+        self.action_page(-1)
+
+    @on(Button.Pressed, "#btn-next")
+    def next_page(self) -> None:
+        self.action_page(1)
+
+    def action_page(self, delta: int) -> None:
+        if (delta > 0 and self.has_next) or (delta < 0 and self.page):
+            self.page += delta
+            self._load_rows()
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action in ("reveal", "preview", "open", "ignore"):
+            return bool(self._records)
+        return True
+
+    @on(DataTable.RowHighlighted)
+    def _buttons(self) -> None:
+        record = self._selected_record()
+        for button in self.query("#btn-open, #btn-reveal, #btn-preview, #btn-ignore"):
+            button.disabled = record is None
+        ignored = record and record.file_id in self._ignored
+        self.query_one("#btn-ignore", Button).label = (
+            "Resume sync (i)" if ignored else "Never download (i)"
+        )
+        self.query_one("#btn-prev", Button).disabled = not self.page
+        self.query_one("#btn-next", Button).disabled = not self.has_next
+        self.refresh_bindings()
+
     def _load_rows(self) -> None:
         table = self.query_one(DataTable)
         cursor = table.cursor_row
-        table.clear()
+        table.clear(columns=True)
+        self._width = self.size.width
+        narrow = self._width < 90
+        if narrow:
+            table.add_columns("When", "File / Course · folder")
+        else:
+            table.add_columns("When", "Course", "File", "In")
         self._records = {}
         try:
             with State(paths.state_db()) as state:
-                records = state.recent_files(300)
+                active = {c.id for c in self.cfg.courses.values() if not c.exclude}
+                records = state.history_page(
+                    active,
+                    self.SCOPES[self.scope],
+                    self.page * self.PAGE,
+                    self.PAGE + 1,
+                    self.query_one(Input).value.strip(),
+                )
+                self.has_next = len(records) > self.PAGE
+                records = records[: self.PAGE]
                 self._ignored = state.ignored_ids()
         except StateError as exc:
+            self._buttons()
             self.status(f"[red]{esc(exc)}[/red]")
             return
         courses = {c.id: c for c in self.cfg.courses.values()}
         today = datetime.now().astimezone().date()
-        week = 0
         for r in records:
             self._records[r.file_id] = r
             p = Path(r.local_path)
@@ -137,10 +230,10 @@ class HistoryView(View):
                 when = f"yesterday {synced:%H:%M}"
             else:
                 when = f"{synced:%d.%m.%Y}"
-            if synced is not None and (today - synced.date()).days < 7:
-                week += 1
             course = courses.get(r.course_id)
-            name = (course.name or course.target) if course else ""
+            name = (course.name or course.target) if course else r.course_id
+            if r.course_id not in active:
+                name = "Archived · " + name
             inside = (
                 rel(p.parent, self.cfg.course_dir(course))
                 if course
@@ -149,23 +242,53 @@ class HistoryView(View):
             if inside == ".":
                 inside = ""
             ignored = r.file_id in self._ignored
-            file_label = f"{clip(p.name, 42)} (ignored)" if ignored else clip(p.name, 48)
+            suffix = " (ignored)" if ignored else ""
+            if narrow:
+                width = max(15, self._width - 22)
+                context = f"{name} · {inside}" if inside else name
+                table.add_row(
+                    Text(when),
+                    Text(
+                        file_label(p.name, width - len(suffix))
+                        + suffix
+                        + "\n"
+                        + clip(context, width)
+                    ),
+                    height=2,
+                    key=r.file_id,
+                )
+                continue
+            room = self._width - 27
             table.add_row(
                 Text(when, style="bold" if when.startswith("today") else "dim"),
-                Text(clip(name, 26), style=f"bold {course_color(r.course_id)}"),
-                Text(file_label, style="dim" if ignored else ""),
-                Text(clip(inside, 28), style="dim"),
+                Text(clip(name, room // 4), style=f"bold {course_color(r.course_id)}"),
+                Text(
+                    file_label(p.name, room // 2 - len(suffix)) + suffix,
+                    style="dim" if ignored else "",
+                ),
+                Text(clip(inside, room // 4), style="dim"),
                 key=r.file_id,
             )
-        if not records:
-            table.add_row("", "", "Nothing synced yet.", "")
-        elif cursor < len(records):
-            table.move_cursor(row=cursor)
-        self.status(
-            f"{plural(week, 'file')} in the last 7 days [dim]· newest first[/dim]"
-            if records
-            else "Nothing synced yet - press s on the home screen."
-        )
+        if records:
+            table.move_cursor(row=min(cursor, len(records) - 1))
+        table.display = bool(records)
+        label = self.SCOPES[self.scope]
+        self.query_one("#btn-scope", Button).label = f"{label} courses (g)"
+        info = f"{label} courses · {plural(len(records), 'file')} shown"
+        if self.page or self.has_next:
+            info += f" · page {self.page + 1} · brackets change page"
+        elif not records:
+            info += (
+                " · Esc clears search"
+                if self.query_one(Input).value
+                else " · g changes course filter"
+            )
+        self.status(info)
+        self._buttons()
+
+    def on_resize(self) -> None:
+        if getattr(self, "_width", self.size.width) != self.size.width:
+            self._load_rows()
 
     def _selected_record(self) -> FileRecord | None:
         table = self.query_one(DataTable)
@@ -266,7 +389,7 @@ class DatesView(View):
 
     def compose(self) -> ComposeResult:
         yield from self.compose_header()
-        with Horizontal(classes="action-bar"):
+        with ActionBar(classes="action-bar"):
             yield Button("Refresh", id="btn-refresh")
         yield RichLog(id="dates-log", markup=True, wrap=True)
         yield Footer()
@@ -339,11 +462,11 @@ class DatesView(View):
 
 class NewsView(View):
     TITLE = "Announcements"
-    HINT = "a show read ones too · x mark all read · v list / text"
+    HINT = "Enter opens an announcement"
     BINDINGS: ClassVar = [
         *View.BINDINGS,
-        Binding("a", "toggle_all", "Show all"),
-        Binding("x", "read_all", "All read"),
+        Binding("a", "toggle_all", "Show all", show=False),
+        Binding("x", "read_all", "All read", show=False),
         Binding("v", "pane", "List / text"),
         Binding("ctrl+r", "refresh", "Refresh", show=False),
     ]
@@ -358,7 +481,7 @@ class NewsView(View):
 
     def compose(self) -> ComposeResult:
         yield from self.compose_header()
-        with Horizontal(classes="action-bar"):
+        with ActionBar(classes="action-bar"):
             yield Button("Show all (a)", id="btn-all")
             yield Button("Mark all read (x)", id="btn-read-all")
             yield Button("List / text (v)", id="btn-pane")
@@ -408,11 +531,18 @@ class NewsView(View):
 
     def action_pane(self) -> None:
         self._body_open = not self._body_open
+        if self._body_open and self.current is not None:
+            self._mark(self.current)
         self._layout_news()
         self.query_one("#news-body" if self._body_open else "#news-list").focus()
 
     def _set_news_text(self, text: str) -> None:
         self.query_one("#news-text", Static).update(text)
+        self.query_one("#news-body").scroll_home(animate=False)
+        if not self.items:
+            self.query_one("#news-list", OptionList).clear_options().add_option(
+                Option(text, disabled=True)
+            )
 
     @work(thread=True, exclusive=True)
     def load(self) -> None:
@@ -454,8 +584,9 @@ class NewsView(View):
                     f"{esc(clip(n.title, 40))}"
                 )
             )
+        self.query_one("#btn-read-all", Button).disabled = not items
         self._set_news_text(
-            "[green]✓ No unread announcements.[/green] [dim]a shows the read ones[/dim]"
+            ("No announcements." if self.show_all else "No unread announcements. · a shows all")
             if not items
             else ""
         )
@@ -473,7 +604,11 @@ class NewsView(View):
         )
         # Read = looked at and moved on (or Enter): the one shown when the screen
         # opens is not read just because it was first in the list.
-        if self.current is not None and self.current != event.option_index:
+        if (
+            self.size.width >= 70
+            and self.current is not None
+            and self.current != event.option_index
+        ):
             self._mark(self.current)
             self.moved = True
         self.current = event.option_index
@@ -499,7 +634,7 @@ class NewsView(View):
         self.marked = True
 
     def on_unmount(self) -> None:
-        if self.moved and self.current is not None:
+        if self.size.width >= 70 and self.moved and self.current is not None:
             self._mark(self.current)
         if self.marked:
             with contextlib.suppress(Exception):  # the app may be closing
@@ -515,7 +650,7 @@ class NewsView(View):
             self.notify(esc(exc), severity="error")
             return
         self.marked = True
-        self.notify(f"{len(self.items)} announcement(s) marked as read.")
+        self.notify(f"{plural(len(self.items), 'announcement')} marked as read.")
         if not self.show_all:
             self.load()
 

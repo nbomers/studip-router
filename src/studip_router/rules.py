@@ -15,6 +15,7 @@ from .fsutil import nfc, split_ext
 from .models import RemoteFile
 
 MATCH_KEYS = {
+    "file_id",
     "folder",
     "name_glob",
     "name_regex",
@@ -56,8 +57,12 @@ class Match:
     case_sensitive: bool = False
     folder_type: tuple[str, ...] = ()  # e.g. ("HomeworkFolder",), case-insensitive
 
+    file_id: str | None = None
+
     def test(self, file: RemoteFile) -> tuple[bool, re.Match[str] | None]:
         """Return (matched, regex match of name_regex for template groups)."""
+        if self.file_id is not None and file.id != self.file_id:
+            return False, None
         fold = (lambda s: s) if self.case_sensitive else str.casefold
         name = nfc(file.name)
         if self.folder is not None and not fnmatch.fnmatchcase(
@@ -207,7 +212,7 @@ def parse_match(raw: Any, where: str, problems: list[str]) -> Match:
         problems.append(f"{where}.case_sensitive: expected bool")
         cs = False
     values: dict[str, Any] = {"case_sensitive": cs}
-    for key in ("folder", "name_glob"):
+    for key in ("folder", "name_glob", "file_id"):
         if key in raw:
             if isinstance(raw[key], str):
                 values[key] = raw[key]

@@ -8,7 +8,6 @@ from rich.text import Text
 from textual import on, work
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal
 from textual.widgets import (
     Button,
     DataTable,
@@ -41,6 +40,7 @@ from ..sync import (
 )
 from .common import NO_MERGE, View, clip, plural, rel, short_path
 from .widgets import (
+    ActionBar,
     ChoiceScreen,
     ConfirmScreen,
     DetailScreen,
@@ -50,12 +50,12 @@ from .widgets import (
 
 class ReorganizeView(View):
     TITLE = "Reorganize"
-    HINT = "s moves files · Enter/d details · u undoes last move"
+    HINT = "Review local moves before applying"
     BINDINGS: ClassVar = [
         *View.BINDINGS,
-        Binding("s", "apply", "Move files"),
-        Binding("d", "details", "Details"),
-        Binding("u", "undo", "Undo last"),
+        Binding("s", "apply", "Move files", show=False),
+        Binding("d", "details", "Details", show=False),
+        Binding("u", "undo", "Undo last", show=False),
         Binding("ctrl+r", "refresh", "Refresh", show=False),
     ]
 
@@ -67,7 +67,7 @@ class ReorganizeView(View):
     def compose(self) -> ComposeResult:
         yield from self.compose_header()
         yield Static("Checking files…", id="status", classes="status")
-        with Horizontal(classes="action-bar"):
+        with ActionBar(classes="action-bar"):
             yield Button("Move files (s)", variant="primary", id="btn-apply")
             yield Button("Details (d)", id="btn-details")
             yield Button("Undo last (u)", id="btn-undo")
@@ -77,7 +77,7 @@ class ReorganizeView(View):
 
     def on_mount(self) -> None:
         table = self.query_one(DataTable)
-        table.add_columns("Now", "→ Moves to", "Problem")
+        table.add_columns("Status", "Now", "→ Moves to")
         table.focus()
         self.load_moves()
 
@@ -117,26 +117,25 @@ class ReorganizeView(View):
         self._call(self._show_moves, moves)
 
     def _show_moves(self, moves: list[Move]) -> None:
-        self.moves = moves
+        self.moves = sorted(moves, key=lambda move: not move.problem)
         table = self.query_one(DataTable)
         table.clear()
         for m in self.moves:
+            width = max(13, min(42, (self.size.width - 18) // 2))
             table.add_row(
-                Text(clip(rel(m.src, self.cfg.root), 45), style="dim"),
-                Text(clip(rel(m.dst, self.cfg.root), 45)),
-                Text(clip(m.problem, 30), style="yellow"),
+                Text("! Blocked" if m.problem else "Ready", style="bold" if m.problem else ""),
+                Text(clip(rel(m.src, self.cfg.root), width), style="dim"),
+                Text(clip(rel(m.dst, self.cfg.root), width)),
             )
         ok = sum(1 for m in self.moves if not m.problem)
         table.display = bool(self.moves)
         self.query_one("#btn-apply", Button).disabled = ok == 0
         self.query_one("#btn-details", Button).disabled = not self.moves
-        self.status(
-            f"{plural(ok, 'file')} can move - [b]s[/b] moves them · "
-            "[b]Enter[/b] details [dim](u undoes)[/dim]"
-            if ok
-            else "[green]✓ [b]Everything is in place.[/b][/green]  "
-            "[dim]u undoes the last move[/dim]"
-        )
+        blocked = len(self.moves) - ok
+        summary = f"[b]{ok} movable · {blocked} blocked[/b]"
+        if blocked:
+            summary += f"\n! {esc(self.moves[0].src.name)} · {esc(self.moves[0].problem)}"
+        self.status(summary if self.moves else "✓ Everything is in place.")
 
     @on(DataTable.RowSelected)
     def action_details(self) -> None:
@@ -158,7 +157,7 @@ class ReorganizeView(View):
             if confirmed:
                 self._run_apply(list(self.moves))
 
-        self.app.push_screen(ConfirmScreen(f"Move {ok} file(s)?", "Undo with u."), apply)
+        self.app.push_screen(ConfirmScreen(f"Move {plural(ok, 'file')}?", "Undo with u."), apply)
 
     @work(thread=True, exclusive=True)
     def _run_apply(self, moves: list[Move]) -> None:
@@ -182,7 +181,7 @@ class ReorganizeView(View):
             self.idle()
         self._call(
             self.notify,
-            f"Moved {done} file(s)" + (f", {len(failed)} failed" if failed else ""),
+            f"Moved {plural(done, 'file')}" + (f", {len(failed)} failed" if failed else ""),
         )
         self._call(self.app.refresh_home)  # type: ignore[attr-defined]
         self._call(self.load_moves)
@@ -209,15 +208,22 @@ class ReorganizeView(View):
 
     def _confirm_undo(self, run_id: int | None, steps: list[UndoStep]) -> None:
         actionable = [s for s in steps if s.op in ("move", "unlink-hardlink") and not s.problem]
+        blocked = [s for s in steps if s.problem]
+        detail = "\n".join(f"{esc(s.dst)} · {esc(s.problem)}" for s in blocked)
+        if not actionable and blocked:
+            self.status(f"! Undo blocked · {detail}")
+            return
         if run_id is None or not actionable:
-            self.notify("Nothing to undo.")
+            self.notify("No earlier moves to undo.")
             return
 
         def undo(ok: bool | None) -> None:
             if ok:
                 self._run_undo(run_id, steps)
 
-        self.app.push_screen(ConfirmScreen(f"Move {len(actionable)} file(s) back?"), undo)
+        self.app.push_screen(
+            ConfirmScreen(f"Move {plural(len(actionable), 'file')} back?", detail), undo
+        )
 
     @work(thread=True, exclusive=True)
     def _run_undo(self, run_id: int, steps: list[UndoStep]) -> None:
@@ -239,7 +245,7 @@ class ReorganizeView(View):
         finally:
             self._working = False
             self.idle()
-        self._call(self.notify, f"Moved {n} file(s) back.")
+        self._call(self.notify, f"Moved {plural(n, 'file')} back.")
         self._call(self.app.refresh_home)  # type: ignore[attr-defined]
         self._call(self.load_moves)
 
@@ -248,11 +254,12 @@ class MergeView(View):
     """Set up and run slide merging per course, without touching the config file."""
 
     TITLE = "Merge slides"
-    HINT = "Enter choose the slides folder · m merge now"
+    HINT = "One PDF per course"
     BINDINGS: ClassVar = [
         *View.BINDINGS,
-        Binding("enter", "choose", "Choose folder"),
-        Binding("m", "merge", "Merge now"),
+        Binding("enter", "choose", "Choose folder", show=False),
+        Binding("m", "merge", "Merge all", show=False),
+        Binding("b", "merge_selected", "Build selected", show=False),
     ]
     OUTPUT = "All slides.pdf"
 
@@ -264,15 +271,15 @@ class MergeView(View):
     def compose(self) -> ComposeResult:
         yield from self.compose_header()
         yield Static(id="status", classes="status")
-        with Horizontal(classes="action-bar"):
+        with ActionBar(classes="action-bar"):
             yield Button("Choose folder (Enter)", variant="primary", id="btn-choose")
-            yield Button("Merge now (m)", id="btn-merge")
+            yield Button("Build selected (b)", id="btn-selected")
+            yield Button("Build all (m)", id="btn-merge")
         yield DataTable(id="merges", cursor_type="row", zebra_stripes=True)
         yield Footer()
 
     def on_mount(self) -> None:
         table = self.query_one(DataTable)
-        table.add_columns("Course", "Slides from", "→ One PDF", "Last run")
         table.focus()
         self.fill()  # merging writes files: only on "m" (and after each sync)
 
@@ -284,13 +291,39 @@ class MergeView(View):
     def _btn_merge(self) -> None:
         self.action_merge()
 
+    @on(Button.Pressed, "#btn-selected")
+    def action_merge_selected(self) -> None:
+        if (course := self._selected()) and course.merge:
+            self.run_merge(course.id)
+
+    @on(DataTable.RowHighlighted)
+    def _output(self) -> None:
+        course = self._selected()
+        self.query_one("#btn-selected", Button).disabled = not course or not course.merge
+        on = sum(1 for c in self.courses if c.merge)
+        text = f"{plural(on, 'course')} configured · automatic after sync"
+        if course and course.merge:
+            path = self.cfg.course_dir(course) / course.merge.source / course.merge.output
+            text += f"\n→ {esc(short_path(str(path)))}"
+            if result := self.results.get(course.id):
+                text += (
+                    f"\n{'✓ Written' if result.written else 'Not written'} · {esc(result.reason)}"
+                )
+        self.status(text if self.courses else "No active courses. Set up Courses first.")
+
     def fill(self, new_results: dict[str, MergeOutcome] | None = None) -> None:
         if new_results:
             self.results.update(new_results)
         self.courses = [c for c in self.cfg.courses.values() if not c.exclude]
         table = self.query_one(DataTable)
         cursor = table.cursor_row
-        table.clear()
+        self._width = self.size.width
+        narrow = self._width < 92
+        table.clear(columns=True)
+        if narrow:
+            table.add_columns("Course", "Slides → PDF / last result")
+        else:
+            table.add_columns("Course", "Slides from", "→ One PDF", "Last run")
         for c in self.courses:
             result = self.results.get(c.id)
             if c.merge is None:
@@ -302,22 +335,33 @@ class MergeView(View):
             if result is not None:
                 last = Text(
                     ("✓ " if result.written else "◎ ") + clip(result.reason, 40),
-                    style="green" if result.written else "dim",
+                    style="bold" if result.written else "dim",
                 )
-            table.add_row(
-                Text(clip(c.name or c.target, 36), style=course_color(c.id)), source, output, last
-            )
+            if narrow:
+                width = max(12, self._width - 24)
+                label = f"{source.plain} → {output.plain}" if c.merge else source.plain
+                table.add_row(
+                    Text(clip(c.name or c.target, 16), style=course_color(c.id)),
+                    Text(clip(label, width) + "\n" + clip(last.plain, width)),
+                    height=2,
+                )
+            else:
+                width = (self._width - 11) // 4
+                table.add_row(
+                    Text(clip(c.name or c.target, width), style=course_color(c.id)),
+                    Text(clip(source.plain, width)),
+                    Text(clip(output.plain, width)),
+                    Text(clip(last.plain, width)),
+                )
         if self.courses:
             table.move_cursor(row=min(cursor, len(self.courses) - 1))
         on = sum(1 for c in self.courses if c.merge)
         self.query_one("#btn-merge", Button).disabled = on == 0
-        self.status(
-            f"{plural(on, 'course')} merged into one PDF "
-            f"[dim]of {len(self.courses)} - after each sync too[/dim]\n"
-            "[b]Enter[/b] chooses a course's slides folder, [b]m[/b] merges now"
-            if self.courses
-            else "No courses set up yet - Courses on the home screen."
-        )
+        self._output()
+
+    def on_resize(self) -> None:
+        if getattr(self, "_width", self.size.width) != self.size.width:
+            self.fill()
 
     def _selected(self):
         table = self.query_one(DataTable)
@@ -361,13 +405,14 @@ class MergeView(View):
             self.results.pop(course.id, None)
             self.fill()
             if value is not None:
-                self.action_merge()
+                self.run_merge(course.id)
 
         self.app.push_screen(
             ChoiceScreen(
                 f"Slides of “{esc(clip(course.name or course.target, 40))}”",
                 choices,
-                f"Every PDF in this folder goes into [b]{esc(self.OUTPUT)}[/b] there, "
+                "Build this course only · "
+                f"[b]{esc(course.merge.output if course.merge else self.OUTPUT)}[/b], "
                 "in file name order. Your files stay as they are.",
             ),
             chosen,
@@ -381,9 +426,13 @@ class MergeView(View):
         self.run_merge()
 
     @work(thread=True, exclusive=True)
-    def run_merge(self) -> None:
+    def run_merge(self, course_id: str | None = None) -> None:
         cfg = self.cfg
-        todo = [c for c in cfg.courses.values() if c.merge and not c.exclude]
+        todo = [
+            c
+            for c in cfg.courses.values()
+            if c.merge and not c.exclude and (course_id is None or c.id == course_id)
+        ]
         collected: dict[str, MergeOutcome] = {}
         try:
             with State(paths.state_db()) as state:
@@ -403,7 +452,7 @@ class DoctorView(View):
     HINT = "Ctrl+Y copy report · Ctrl+R refresh"
     BINDINGS: ClassVar = [
         *View.BINDINGS,
-        Binding("ctrl+y", "copy", "Copy"),
+        Binding("ctrl+y", "copy", "Copy", show=False),
         Binding("ctrl+r", "refresh", "Refresh", show=False),
     ]
 
@@ -413,7 +462,7 @@ class DoctorView(View):
 
     def compose(self) -> ComposeResult:
         yield from self.compose_header()
-        with Horizontal(classes="action-bar"):
+        with ActionBar(classes="action-bar"):
             yield Button("Copy report (Ctrl+Y)", id="btn-copy")
             yield Button("Refresh", id="btn-refresh")
         yield RichLog(id="doctor-log", markup=True, wrap=True)
@@ -465,15 +514,13 @@ class DoctorView(View):
         rank = {"fail": 0, "warn": 1, "info": 2, "ok": 3}
         counts = {level: sum(1 for c in checks if c.level == level) for level in rank}
         summary = (
-            "[green]✓ [b]All checks passed[/b][/green]"
+            "[b]✓ [b]All checks passed[/b][/b]"
             if not counts["fail"] and not counts["warn"]
             else " · ".join(
                 part
                 for part in (
                     f"[red][b]{counts['fail']} failed[/b][/red]" if counts["fail"] else "",
-                    f"[yellow][b]{counts['warn']} warning(s)[/b][/yellow]"
-                    if counts["warn"]
-                    else "",
+                    f"! {plural(counts['warn'], 'warning')}" if counts["warn"] else "",
                     f"[b]{counts['ok']}[/b] ok",
                 )
                 if part

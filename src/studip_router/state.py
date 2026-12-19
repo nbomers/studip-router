@@ -418,6 +418,56 @@ class State:
         )
         self._db.commit()
 
+    def history_page(
+        self, active_ids: set[str], scope: str, offset: int, limit: int, query: str = ""
+    ) -> list[FileRecord]:
+        """Newest first, applying course scope before limiting the page."""
+        marks = ", ".join("?" for _ in active_ids)
+        where = ""
+        params: list[str | int] = []
+        if scope in ("Active", "Archived"):
+            op = "IN" if scope == "Active" else "NOT IN"
+            where = f" WHERE course_id {op} ({marks})"
+            params.extend(active_ids)
+        if query:
+            self._db.create_function("fold", 1, str.casefold)
+            where += " AND " if where else " WHERE "
+            where += "(instr(fold(remote_name), ?) OR instr(fold(local_path), ?))"
+            params.extend([query.casefold(), query.casefold()])
+        rows = self._db.execute(
+            "SELECT * FROM files"
+            + where
+            + " ORDER BY synced_at DESC, local_path, file_id LIMIT ? OFFSET ?",
+            [*params, limit, offset],
+        )
+        return [_record(r) for r in rows]
+
+    def last_sync(self, *, successful: bool = False) -> sqlite3.Row | None:
+        rows = self._db.execute(
+            "SELECT * FROM runs WHERE finished_at IS NOT NULL AND mode = 'sync' "
+            "ORDER BY run_id DESC"
+        )
+        for row in rows:
+            if not successful:
+                return row
+            try:
+                summary = json.loads(row["summary"] or "null")
+            except ValueError:
+                continue
+            if isinstance(summary, dict) and not any(
+                summary.get(k)
+                for k in (
+                    "interrupted",
+                    "aborted",
+                    "failed",
+                    "course_errors",
+                    "planning_errors",
+                    "merge_errors",
+                )
+            ):
+                return row
+        return None
+
     def last_run(self) -> sqlite3.Row | None:
         return self._db.execute(
             "SELECT * FROM runs WHERE finished_at IS NOT NULL ORDER BY run_id DESC LIMIT 1"

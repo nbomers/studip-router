@@ -6,6 +6,24 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Refreshed the home screen with a compact Stud.IP header, clearer keyboard
+  hints and Esc to collapse the expanded menu.
+- Added Preview to the main menu, compact controls and a review option for large syncs.
+- Added file and path search, course filters and paging to What's new.
+- Added a list of saved files in default folders, exact `file_id` rules and rule details.
+- Separated building one course's slides from building all configured courses.
+
+### Fixed
+
+- A refresh invalidates the old sync plan immediately. Hidden file selections and
+  filters no longer act on a running or finished sync.
+- Unavailable courses, blocked moves and interrupted syncs stay visible.
+  Metadata-only checks preserve file history and the actual local path.
+- Setup retains course selections and folder names. In narrow terminals, browsing
+  announcement titles leaves them unread. Overwrite confirmation defaults to cancel.
+
 ## [0.6.0] - 2026-12-03
 
 ### Added

@@ -27,6 +27,8 @@ from ..sync import (
     SyncPlan,
 )
 
+WORDMARK = "[b]Stud[#ff8080].[/]IP[/b]  Router"
+
 
 def backup_name(cfg: Config) -> str:
     """Actual backup filename next to the active profile's config."""
@@ -276,66 +278,93 @@ class View(Screen):
             found.first(Static).update(text)
 
 
-def plan_summary(plan: SyncPlan, *, limit: int = 15) -> str:
-    """Confirm dialog text (markup): headline plus the concrete files to sync."""
-    from ..report import STYLE, SYMBOL
+def course_status(plan: SyncPlan) -> str:
+    checked = len(plan.plans)
+    total = checked + plan.unavailable
+    return f"{checked} of {total} {'course' if total == 1 else 'courses'} checked"
 
+
+def course_warnings(plan: SyncPlan) -> list[str]:
+    warnings = []
+    for reason, names in (
+        ("Could not read", [n for n, _ in plan.errors]),
+        ("Access denied", plan.closed),
+        ("No longer listed", [c.name or c.target for c in plan.missing]),
+    ):
+        if names:
+            warnings.append(f"! {reason}: {esc(', '.join(names))}")
+    return warnings
+
+
+def file_label(name: str, width: int) -> str:
+    """Keep the distinguishing number even when the middle would be clipped."""
+    import re
+
+    short = clip(name, width)
+    numbers = re.findall(r"\d+", name)
+    missing = [n for n in numbers if n not in short]
+    if missing:
+        prefix = " ".join(missing) + " · "
+        if len(prefix) + 8 <= width:
+            return prefix + clip(name, width - len(prefix))
+    return short
+
+
+def planned_label(a: Action) -> str:
+    if is_default_routed(a):
+        return "! Check"
+    return {
+        Kind.DOWNLOAD: "+ New",
+        Kind.NEW_VERSION: "↻ Version",
+        Kind.OVERWRITE: "↻ Replace",
+        Kind.ERROR: "! Error",
+        Kind.SKIP: "- Skip",
+        Kind.REFRESH: "Metadata",
+        Kind.ADOPT: "On disk",
+        Kind.MOVE: "Rename",
+        Kind.MKDIR: "+ Folder",
+        Kind.UNZIP: "Extract",
+    }[a.kind]
+
+
+def plan_summary(plan: SyncPlan, *, limit: int = 3, width: int = 68) -> str:
+    """A compact confirmation. The preview retains all rows and full details."""
     counts = summarize(plan)
     parts = []
     for key, label in (
         ("download", "new"),
-        ("new-version", "new version(s)"),
-        ("overwrite", "updated"),
-        ("adopt", "already on disk"),
-        ("mkdir", "folder(s) to create"),
-        ("error", "problem(s)"),
+        ("new-version", "new version"),
+        ("overwrite", "to replace"),
+        ("adopt", "on disk"),
+        ("mkdir", "folder"),
+        ("error", "problem"),
+        ("refresh", "metadata only"),
+        ("rename", "to rename"),
+        ("unzip", "to extract"),
     ):
-        if counts.get(key):
-            parts.append(f"[b]{counts[key]} {label}[/b]")
-    default = counts.get("default-routed", 0)
-    if default:
-        parts.append(f"[yellow][b]{default}[/b] to the [b]default folder[/b][/yellow]")
-    skipped = sum(skipped_reasons(plan).values())
-    if skipped:
-        parts.append(f"[dim]{skipped} not downloaded[/dim]")
-    headline = " · ".join(parts) or "nothing to do"
-
-    items: list[tuple[int, str, str, Action]] = []
-    courses_with_changes: set[str] = set()
-    for course_plan in plan.plans:
-        short_course = Path(course_plan.course.target).name or course_plan.course.name
-        for a in course_plan.actions:
-            if a.kind in (Kind.SKIP, Kind.ERROR, Kind.MKDIR):
-                continue
-            courses_with_changes.add(course_plan.course.id)
-            priority = 0 if is_default_routed(a) else (1 if a.transfers else 2)
-            local = (
-                rel(a.dest, course_plan.course_dir) if a.dest else (a.file.name if a.file else "")
-            )
-            items.append((priority, short_course, local, a))
-    if not items:
-        return headline
-    items.sort(key=lambda item: item[0])
-    multi_course = len(courses_with_changes) > 1
-    tag_map = {
-        Kind.NEW_VERSION: "[dim](new version)[/dim]",
-        Kind.OVERWRITE: "[dim](updated)[/dim]",
-        Kind.MOVE: "[dim](renamed)[/dim]",
-        Kind.ADOPT: "[dim](already on disk)[/dim]",
-        Kind.REFRESH: "[dim](metadata)[/dim]",
-        Kind.UNZIP: "[dim](unzip)[/dim]",
-    }
-    lines = [headline, ""]
-    for _, short_course, local, a in items[:limit]:
-        flagged = is_default_routed(a)
-        sym = "[yellow]![/]" if flagged else f"[{STYLE[a.kind]}]{SYMBOL[a.kind]}[/]"
-        course_prefix = f"[b]{esc(clip(short_course, 22))}[/] · " if multi_course else ""
-        tag = "[yellow](default folder)[/yellow]" if flagged else tag_map.get(a.kind, "")
-        suffix = f"  {tag}" if tag else ""
-        lines.append(f"  {sym} {course_prefix}{esc(clip(local, 48))}{suffix}")
-    more = len(items) - limit
-    if more > 0:
-        lines.append(f"  [dim]… and {more} more (choose No to browse the full list)[/dim]")
+        if n := counts.get(key):
+            if key in ("new-version", "mkdir", "error") and n != 1:
+                label += "s"
+            parts.append(f"[b]{n} {label}[/b]")
+    if default := counts.get("default-routed"):
+        parts.append(f"! {default} to the default folder")
+    if skipped := sum(skipped_reasons(plan).values()):
+        parts.append(f"{skipped} skipped")
+    lines = [" · ".join(parts) or "nothing to do"]
+    if plan.unavailable:
+        lines.extend([course_status(plan), *course_warnings(plan)])
+    elif len(plan.plans) == 1:
+        c = plan.plans[0].course
+        lines.append(esc(clip(c.name or c.target, width)))
+    items = [(p, a) for p in plan.plans for a in p.actions if a.kind not in (Kind.SKIP, Kind.ERROR)]
+    items.sort(key=lambda pair: not is_default_routed(pair[1]))
+    for p, a in items[:limit]:
+        local = rel(a.dest, p.course_dir) if a.dest else (a.file.name if a.file else "")
+        prefix = f"{clip(Path(p.course.target).name, 12)} · " if len(plan.plans) > 1 else ""
+        label = f"{planned_label(a)}  {prefix}"
+        lines.append(esc(label + file_label(local, max(10, width - cell_len(label)))))
+    if len(items) > limit:
+        lines.append(f"… {len(items) - limit} more")
     return "\n".join(lines)
 
 
@@ -351,7 +380,7 @@ def plan_summary_short(plan: SyncPlan) -> str:
         parts.append(f"[b]{updated} updated[/b]")
     other = sum(counts.get(k, 0) for k in ("adopt", "refresh", "rename", "mkdir", "unzip"))
     if other and not parts:
-        parts.append(f"[b]{other}[/b] small change(s)")
+        parts.append(plural(other, "small change"))
     return " · ".join(parts) or "nothing to download"
 
 

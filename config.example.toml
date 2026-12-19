@@ -121,6 +121,7 @@ merge = { source = "Skript : Alle Folien", output = "Alle Folien.pdf" }
 # Rules are checked top to bottom; the first match wins.
 # Match keys (all optional, combined with AND):
 #   folder             glob on the Stud.IP folder path, e.g. "Übungen*"
+#   file_id            exact Stud.IP file reference ID (created by "Only this file")
 #   name_glob          glob on the file name, e.g. "*VL*.pdf"
 #   name_regex         regex on the file name; groups usable in `rename`
 #   ext                ["pdf", "zip"]

@@ -15,8 +15,18 @@ Configuration keys stay in English so examples can be shared unchanged.
 | Rule | Sortierregel | First matching rule decides; order matters. |
 | Default folder | Auffangordner | Receives files that no rule or category places. |
 | Preview | Vorschau | Plans with real server metadata; downloads nothing. |
-| Test a file name | Regeltest | Simulates the metadata you enter; does not inspect a real document. |
+| Test | Regeltest | Simulates the metadata you enter; does not inspect a real document. |
 | Reorganize / Undo | Umsortieren / Rückgängig | Moves tracked files with a journal; never replaces an occupied target. |
+
+## Home screen
+
+Use the arrow keys to select an action and Enter to open it. The first row
+suggests what to do next. Press `+` for more actions and `Esc` to return to
+the quick actions. Letter shortcuts work with either menu.
+
+The header uses a terminal interpretation of the [Stud.IP signet](https://github.com/BuggerSee/studip/blob/cfa830fcf0ecd9b2d98859ea45d4fcad7d267118/public/assets/images/favicon.svg).
+Below 64 columns or 21 lines, the wordmark stays and the symbol is hidden.
+The app renders both locally without downloading images.
 
 ## Sorting priority and vocabulary
 
@@ -56,15 +66,39 @@ processes the complete plan. Press Enter to return to the table, and Escape to
 clear and hide the filter. This keeps everyday navigation keys active when the
 filter is not being edited.
 
-Rules → Test a file name is a simulation. The initial size is 1 MB, MIME is
+The confirmation shows up to three examples. **Review** (`p`) returns to
+the full, unfiltered list. A course that could not be checked stays visible
+in the confirmation and the result. During transfer, `Esc` stops after the
+current file. Once the run ends, `Enter` fetches a fresh preview.
+
+**What's new** (`w`) lists local files by when their content arrived.
+A metadata refresh or rename keeps the original date. Use `/` to search
+file names and paths, `g` to cycle through all, active and archived courses,
+and `[` or `]` for pages of 300 files. On macOS, Space previews a file.
+On Linux, Space and Enter both open it. Use `i` again to resume syncing an
+ignored file.
+
+**Rules → Default folders** (`r`, then `p`) lists saved files for active
+courses even when there are no pending downloads. Select one and press
+`+` to choose **Only this file**, a folder, or a name pattern when available.
+The confirmation lists matching saved files. Saving a rule leaves them
+where they are. Use **Review moves** (`o`) to inspect and confirm moves
+separately. Blocked moves show a reason and are skipped.
+
+Rules → Test is a simulation. The initial size is 1 MB, MIME is
 guessed from the file name when left empty (falling back to
 `application/octet-stream`), change time is now, and description and folder
 type are empty. Edit those fields to test size/date/MIME/description/type rules
 as well as exclusions (`max_size_mb`, excluded MIME types or globs). A
 hypothetical test cannot predict local-file adoption, download failures or
 server permissions; use Preview for the actual sync plan. Your rules lists
-every configured match condition in first-match order and lets you delete
-rules directly (`x` or the **Delete selected rule** button).
+rules in first-match order. Press Enter for all conditions and the full
+target. Press `t` to test with a matching saved example if one is available,
+or `x` to review a deletion.
+
+**Merge slides** builds a PDF for the selected course when you pick a
+source folder. Use `b` to rebuild that course or `m` to build all configured
+active courses. The selected row shows the output path and last result.
 
 ## Small terminals, mouse and keyboard access
 
@@ -73,7 +107,8 @@ vertically when needed. Primary screens and dialogs provide clickable action
 buttons alongside keyboard shortcuts, and `f` opens the sync or course folder
 in your file manager. At widths below 70 columns, announcements show one pane;
 Enter opens the selected announcement and `v` switches between the list and
-text. Resize is supported without restarting. For regular use 80×24 or larger
+text. Browsing titles alone leaves them unread. **More** on the action bar
+shows additional commands that do not fit on screen. Resize is supported without restarting. For regular use 80×24 or larger
 offers the clearest tables. Arrow keys and Tab work throughout; j/k are
 alternatives outside text inputs. Status symbols and words accompany colors so
 color alone is never required to understand a result.

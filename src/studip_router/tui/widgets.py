@@ -161,11 +161,26 @@ class ConfirmScreen(ModalScreen[bool]):
         Binding("y", "answer(True)", "Yes"),
         Binding("enter", "enter", "Confirm", show=False),
         Binding("n,escape", "answer(False)", "No"),
+        Binding("p", "review_plan", show=False),
+        Binding("pagedown", "scroll_detail('page_down')", show=False),
+        Binding("pageup", "scroll_detail('page_up')", show=False),
+        Binding("home", "scroll_detail('home')", show=False),
+        Binding("end", "scroll_detail('end')", show=False),
     ]
     ENTER_DELAY = 0.4  # seconds
 
-    def __init__(self, question: str, detail: str = "", *, default: bool = True) -> None:
+    def __init__(
+        self,
+        question: str,
+        detail: str = "",
+        *,
+        default: bool = True,
+        yes: str = "Yes",
+        no: str = "No",
+        review: str = "",
+    ) -> None:
         super().__init__()
+        self.yes, self.no, self.review = yes, no, review
         self.question = question
         self.detail = detail
         self.default = default  # what Enter answers; False for risky questions
@@ -178,16 +193,18 @@ class ConfirmScreen(ModalScreen[bool]):
         with Vertical(classes="dialog"):
             yield Label(self.question, classes="question")
             if self.detail:
-                with VerticalScroll(id="confirm-scroll", can_focus=False):
+                with VerticalScroll(id="confirm-scroll"):
                     yield Static(self.detail, classes="detail")
             with Horizontal(classes="buttons"):
+                if self.review:
+                    yield Button(self.review, id="review")
                 yield Button(
-                    "Yes  (y)",
+                    f"{self.yes} (y)",
                     variant="primary" if self.default else "default",
                     id="yes",
                 )
                 yield Button(
-                    "No  (n)",
+                    f"{self.no} (n)",
                     variant="default" if self.default else "primary",
                     id="no",
                 )
@@ -198,6 +215,9 @@ class ConfirmScreen(ModalScreen[bool]):
 
     @on(Button.Pressed)
     def pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "review":
+            self.action_review_plan()
+            return
         if event.button.id == "yes" and self._too_early():
             return
         self.dismiss(event.button.id == "yes")
@@ -205,6 +225,15 @@ class ConfirmScreen(ModalScreen[bool]):
     def action_enter(self) -> None:
         if not self._too_early():
             self.dismiss(self.default)
+
+    def action_scroll_detail(self, where: str) -> None:
+        if self.detail:
+            pane = self.query_one("#confirm-scroll", VerticalScroll)
+            getattr(pane, f"scroll_{where}")()
+
+    def action_review_plan(self) -> None:
+        if self.review:
+            self.dismiss(None)
 
     def action_answer(self, value: bool) -> None:
         self.dismiss(value)
@@ -463,13 +492,17 @@ HELP = """\
   +          preview: add a rule for files like this one
   b          preview: report a file sorted wrong (you send it)
   d          preview / reorganize: full paths and details (Ctrl+Y copies)
-  /          preview: filter by course or path (Esc clears)
-  [ / ]      preview: previous / next page
+  /          filter the preview only. Sync still applies to all changes.
+  [ / ]      preview or history: previous / next page
+  /          history: search file names and paths
+  g          history: all / active / archived courses
   v          preview: show / hide skipped files
              announcements: switch list / text on small screens
   i          preview / what's new: never download (again: download it)
   w          rules: add ticked suggestions
-  m          merge slides: merge now
+  p          rules: saved files in default folders
+  t          your rules: test with an example
+  b / m      merge slides: build selected course / all courses
   u          settings / reorganize: undo last change
   e          settings: open config file in text editor
   L / O      settings: log in / log out
@@ -499,3 +532,60 @@ class HelpScreen(ModalScreen[None]):
     @on(Button.Pressed, "#close")
     def action_dismiss_help(self) -> None:
         self.dismiss(None)
+
+
+class ActionBar(Horizontal):
+    """Keep up to three commands in view. Overflow uses the same button handlers."""
+
+    def on_mount(self) -> None:
+        self.more = Button("More…", classes="overflow")
+        self.mount(self.more)
+        for button in self.query(Button):
+            if button is not self.more:
+                self.watch(button, "label", self.reflow, init=False)
+                self.watch(button, "disabled", self.reflow, init=False)
+        self.call_after_refresh(self.reflow)
+
+    def on_resize(self) -> None:
+        self.reflow()
+
+    def reflow(self) -> None:
+        from rich.cells import cell_len
+
+        if not hasattr(self, "more"):
+            return
+        buttons = []
+        for b in self.query(Button):
+            if b is self.more:
+                continue
+            if b.disabled:
+                b.display = False
+            else:
+                buttons.append(b)
+        self.more.styles.width = 9
+        remaining = self.content_size.width
+        overflow = False
+        for index, button in enumerate(buttons):
+            width = max(6, cell_len(str(button.label)) + 4) + 1
+            button.styles.width = width - 1
+            reserve = 10 if index < len(buttons) - 1 else 0
+            overflow = overflow or index >= 3 or width + reserve > remaining
+            button.display = not overflow
+            remaining -= width
+        self.more.display = overflow
+        self.styles.height = 2 if buttons else 0
+
+    @on(Button.Pressed, ".overflow")
+    def open_menu(self, event: Button.Pressed) -> None:
+        event.stop()
+        choices = [
+            (b, str(b.label)) for b in self.query(Button) if not b.display and not b.disabled
+        ]
+        if choices:
+            self.app.push_screen(ChoiceScreen("More actions", choices), self.selected)
+        else:
+            self.notify("No other actions available.")
+
+    def selected(self, button: Button | None) -> None:
+        if button and not button.disabled:
+            self.screen.post_message(Button.Pressed(button))

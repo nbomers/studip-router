@@ -55,6 +55,7 @@ from ..wizard import (
     render_config,
     unique_course_folder_names,
 )
+from .common import WORDMARK, plural
 from .widgets import ConfirmScreen, TextScreen
 
 AUTO_SYNC_MINUTES = 120  # the interval the setup offers; Settings has the others
@@ -128,6 +129,7 @@ class SetupScreen(Screen):
         self.home = Path.home()
         self.matches: list[tuple[str, str]] = []
         self.keychain_missing = False
+        self._drafts: dict[Path, tuple[dict[str, tuple[bool, str]], str, str]] = {}
 
     def action_back(self) -> None:
         """Esc goes one step back, as everywhere else; on step 1 it asks before quitting."""
@@ -143,82 +145,97 @@ class SetupScreen(Screen):
                 ConfirmScreen("Quit the setup?", "Nothing is saved yet."), confirmed
             )
             return
+        if shown == 2 and self.root is not None:
+            selected = set(self.query_one(SelectionList).selected)
+            self._drafts[self.root] = (
+                {c.id: (i in selected, self.names[i]) for i, c in enumerate(self.courses)},
+                self.query_one("#course-folders", Input).value,
+                self.query_one("#default-target", Input).value,
+            )
         steps[shown].display = False
         steps[shown - 1].display = True
         focus = {0: "#url", 1: "#root-choices", 2: "#course-select"}[shown - 1]
         self.query_one(focus).focus()
+        self.call_after_refresh(self._scroll_top)
+
+    def _scroll_top(self) -> None:
+        for form in self.query(".form"):
+            if form.display:
+                form.scroll_home(animate=False)
 
     def compose(self) -> ComposeResult:
-        yield Static(
-            " [b]Welcome to studip-router[/b]  [dim]4 short steps[/dim]", classes="view-title"
-        )
-        with VerticalScroll(id="setup"):
-            with Vertical(id="step1", classes="form"):
-                yield Static("[b]1/4  Log in to Stud.IP[/b]")
-                yield Label(
-                    "Your university or its Stud.IP address  "
-                    "[dim](type the name, or paste the address from the browser)[/dim]"
-                )
-                yield Input(placeholder="e.g. Göttingen  or  studip.uni-xyz.de", id="url")
-                unis = OptionList(id="unis")
-                unis.display = False
-                yield unis
-                yield Static(id="url-hint", classes="dim")
-                yield Label("Username  [dim](your university login, usually not the e-mail)[/dim]")
-                yield Input(id="username")
-                yield Label("Password  [dim](stays in your keychain)[/dim]", id="password-label")
-                yield Input(password=True, id="password")
-                yield Static(id="status", classes="status")
-                busy = ProgressBar(id="busy", show_eta=False, show_percentage=False)
-                busy.display = False
-                yield busy
-                yield Button("Connect", variant="primary", id="connect")
-            with Vertical(id="step2", classes="form"):
-                yield Static(id="root-title")
-                yield OptionList(id="root-choices")
-                yield Label("Folder  [dim](created if it does not exist)[/dim]")
-                yield Input(id="root")
-                yield Static(id="root-status", classes="status")
+        with Vertical(id="setup"):
+            with Vertical(id="step1"):
+                yield Static(f" {WORDMARK}   │   1/4  Log in", classes="view-title", id="welcome")
+                with VerticalScroll(classes="form", can_focus=False):
+                    yield Label("University name or Stud.IP address")
+                    yield Input(placeholder="e.g. Göttingen  or  studip.uni-xyz.de", id="url")
+                    unis = OptionList(id="unis")
+                    unis.display = False
+                    yield unis
+                    yield Static(id="url-hint", classes="dim")
+                    yield Label("Username  [dim](university login)[/dim]")
+                    yield Input(id="username")
+                    yield Label(
+                        "Password  [dim](stays in your keychain)[/dim]", id="password-label"
+                    )
+                    yield Input(password=True, id="password")
+                    yield Static(id="status", classes="status")
+                    busy = ProgressBar(id="busy", show_eta=False, show_percentage=False)
+                    busy.display = False
+                    yield busy
+                with Horizontal(classes="buttons"):
+                    yield Button("Connect", variant="primary", id="connect")
+            with Vertical(id="step2"):
+                yield Static(" [b]2/4  Choose the main folder[/b]", classes="view-title")
+                with VerticalScroll(classes="form", can_focus=False):
+                    yield Static(id="root-title")
+                    yield OptionList(id="root-choices")
+                    yield Label("Folder  [dim](created if it does not exist)[/dim]")
+                    yield Input(id="root")
+                    yield Static(id="root-status", classes="status")
                 with Horizontal(classes="buttons"):
                     yield Button("Back", id="back2")
                     yield Button("Next", variant="primary", id="next")
-            with Vertical(id="step3", classes="form"):
-                yield Static(id="courses-title")
-                yield SelectionList[int](id="course-select")
-                yield Label("Subfolders of a new course folder  [dim](comma separated)[/dim]")
-                yield Input(id="course-folders")
-                yield Label("Folder for everything else")
-                yield Input(id="default-target")
+            with Vertical(id="step3"):
+                yield Static(" [b]3/4  Choose courses · Space selects[/b]", classes="view-title")
+                with VerticalScroll(classes="form", can_focus=False):
+                    yield SelectionList[int](id="course-select")
+                    with Horizontal(classes="buttons"):
+                        yield Button("Rename (r)", id="rename-folder")
+                        yield Button("All / none (a)", id="toggle-all")
+                    yield Label("Subfolders of a new course folder  [dim](comma separated)[/dim]")
+                    yield Input(id="course-folders")
+                    yield Label("Folder for everything else")
+                    yield Input(id="default-target")
                 with Horizontal(classes="buttons"):
                     yield Button("Back", id="back3")
-                    yield Button("Rename folder (r)", id="rename-folder")
-                    yield Button("All / none (a)", id="toggle-all")
                     yield Button("Next", variant="primary", id="next3")
-            with Vertical(id="step4", classes="form"):
-                yield Static(
-                    "[b]4/4  Almost done[/b]  [dim]Change anything later in Settings (,)[/dim]"
-                )
-                with Horizontal(classes="switch-row"):
-                    yield Switch(value=False, id="auto-sync")
-                    yield Static(id="auto-sync-label", classes="switch-label")
-                with Horizontal(classes="switch-row"):
-                    yield Switch(value=True, id="notify")
+            with Vertical(id="step4"):
+                yield Static(" [b]4/4  Review and save[/b]", classes="view-title")
+                with VerticalScroll(classes="form", can_focus=False):
+                    yield Static(id="setup-summary")
+                    with Horizontal(classes="switch-row"):
+                        yield Switch(value=False, id="auto-sync")
+                        yield Static(id="auto-sync-label", classes="switch-label")
+                    with Horizontal(classes="switch-row"):
+                        yield Switch(value=True, id="notify")
+                        yield Static(
+                            "Notify me about new files and problems  "
+                            "[dim](after background syncs)[/dim]",
+                            classes="switch-label",
+                        )
+                    with Horizontal(classes="switch-row"):
+                        yield Switch(value=True, id="skip-large")
+                        yield Static(
+                            "Skip videos and files over 200 MB  [dim](lecture recordings)[/dim]",
+                            classes="switch-label",
+                        )
                     yield Static(
-                        "Notify me about new files and problems  "
-                        "[dim](after background syncs)[/dim]",
-                        classes="switch-label",
+                        "[dim]Also set: a file changed on Stud.IP is saved as [b]name_v2.pdf[/b], "
+                        "old copies stay · ZIP archives stay packed.[/dim]",
+                        classes="status",
                     )
-                with Horizontal(classes="switch-row"):
-                    yield Switch(value=True, id="skip-large")
-                    yield Static(
-                        "Skip videos and files over 200 MB  [dim](lecture recordings)[/dim]",
-                        classes="switch-label",
-                    )
-                yield Static(
-                    "[dim]Also set: a file changed on Stud.IP is saved as [b]name_v2.pdf[/b], "
-                    "the old one stays · ZIP archives stay packed · nothing is ever deleted.[/dim]",
-                    classes="status",
-                )
                 with Horizontal(classes="buttons"):
                     yield Button("Back", id="back4")
                     yield Button("Save", variant="primary", id="save")
@@ -227,7 +244,8 @@ class SetupScreen(Screen):
     def on_mount(self) -> None:
         for step in ("#step2", "#step3", "#step4"):
             self.query_one(step).display = False
-        self.query_one("#url", Input).focus()
+        self.query_one("#url", Input).focus(scroll_visible=False)
+        self.call_after_refresh(self._scroll_top)
 
     @on(Button.Pressed, "#back2, #back3, #back4")
     def _back_button(self) -> None:
@@ -391,9 +409,8 @@ class SetupScreen(Screen):
             else ""
         )
         self.query_one("#root-title", Static).update(
-            f"[green]✓ Connected[/green] - [b]{esc(len(courses))}[/b] courses in {where}"
+            f"[b]✓ Connected[/b] - [b]{esc(len(courses))}[/b] courses in {where}"
             f"{keychain}\n\n"
-            "[b]2/4  Where do your course folders live?[/b]  "
             + (
                 "[dim]Found: the first one already holds your courses.[/dim]"
                 if found
@@ -455,6 +472,7 @@ class SetupScreen(Screen):
         self.targets = [propose_target(c.title, folders) for c in self.courses]
         self.names = unique_course_folder_names([c.title for c in self.courses])
         selection = self.query_one(SelectionList)
+        saved, folders_text, default_text = self._drafts.get(root, ({}, "", ""))
         selection.clear_options()
         for i, course in enumerate(self.courses):
             # a course with a folder, and every course of the newest semester (new
@@ -463,21 +481,24 @@ class SetupScreen(Screen):
                 self.current is not None
                 and newest_semester_course(course, self.current, self.upcoming)
             )
+            if course.id in saved:
+                ticked, self.names[i] = saved[course.id]
             selection.add_option((self._label(i), i, ticked))
-        self.query_one("#courses-title", Static).update(
-            "[b]3/4  Which courses should be synced?[/b]  [dim]Space ticks · "
-            "r renames the new folder · a all/none[/dim]"
-        )
         dirs = [root / t for t in self.targets if t]
         template = detect_course_folders(dirs) or DEFAULT_COURSE_FOLDERS
-        self.query_one("#course-folders", Input).value = ", ".join(template)
+        self.query_one("#course-folders", Input).value = (
+            folders_text if root in self._drafts else ", ".join(template)
+        )
         default = detect_default_target(dirs) or (
             "Sonstiges" if "Sonstiges" in template else template[-1]
         )
-        self.query_one("#default-target", Input).value = default
+        self.query_one("#default-target", Input).value = (
+            default_text if root in self._drafts else default
+        )
         self.query_one("#step2").display = False
         self.query_one("#step3").display = True
         selection.focus()
+        self.call_after_refresh(self._scroll_top)
 
     def _rename_highlighted(self) -> None:
         selection = self.query_one(SelectionList)
@@ -532,9 +553,17 @@ class SetupScreen(Screen):
                 else "  [dim](needs a keychain for the password)[/dim]"
             )
         )
+        selected = self.query_one(SelectionList).selected
+        summary = [f"{plural(len(selected), 'active course')} · {esc(self.root)}"]
+        for i in selected:
+            summary.append(
+                f"{esc(self.courses[i].title)} → {esc(self.targets[i] or self.names[i])}"
+            )
+        self.query_one("#setup-summary", Static).update("\n".join(summary))
         self.query_one("#step3").display = False
         self.query_one("#step4").display = True
         (switch if available else self.query_one("#notify", Switch)).focus()
+        self.call_after_refresh(self._scroll_top)
 
     # -- step 4: defaults, then save ---------------------------------------------------
 
@@ -620,7 +649,7 @@ class SetupScreen(Screen):
                 f"in {esc(display_path(root, self.home))}, each with: {esc(', '.join(template))}"
             )
             self.app.push_screen(
-                ConfirmScreen(f"Create {len(to_create)} course folder(s)?", inside), write
+                ConfirmScreen(f"Create {plural(len(to_create), 'course folder')}?", inside), write
             )
         else:
             write()
