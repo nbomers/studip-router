@@ -1,4 +1,4 @@
-"""Apply a plan. Never deletes; every file reaches its folder through ``fsutil.publish``."""
+"""Apply a plan, publish downloads atomically and extract archives when requested."""
 
 from __future__ import annotations
 
@@ -162,7 +162,7 @@ def _unzip(action: Action, state: State, run_id: int, outcome: Outcome) -> None:
     except Exception as exc:  # encrypted, unsupported method, broken: this file only
         log.error("unzip failed for %s: %s", action.dest, exc)
         outcome.failed.append((action, f"unzip failed: {exc}"))
-        # A file system problem (disk full, permissions) passes: try again next sync.
+        # A temporary filesystem problem is eligible for retry.
         # A broken/encrypted archive or archive-internal collision stays until it changes.
         permanent = isinstance(exc, (FileExistsError, IsADirectoryError, NotADirectoryError)) or (
             isinstance(exc, OSError) and getattr(exc, "errno", None) == 36  # ENAMETOOLONG

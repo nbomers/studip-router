@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import logging
-import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from pathlib import Path
 
 from . import auth, paths
 from .api import ApiError, AuthFailed, StudipClient
@@ -308,8 +306,7 @@ def _execute_locked(
     result = RunResult(Outcome())
     try:
         for plan in sync_plan.plans:
-            for directory, _, _ in os.walk(plan.course_dir):
-                cleanup_stale_parts(Path(directory))
+            cleanup_stale_parts(plan.course_dir, recursive=True)
             todo = [a for a in plan.actions if a.kind not in (Kind.SKIP, Kind.ERROR)]
             if todo:
                 if on_course:

@@ -214,26 +214,39 @@ def part_path(dest: Path) -> Path:
     return dest.with_name(f"{base}.{secrets.token_hex(4)}.part")
 
 
-def cleanup_stale_parts(directory: Path, older_than: float = 24 * 3600) -> list[Path]:
+def cleanup_stale_parts(
+    directory: Path, older_than: float = 24 * 3600, *, recursive: bool = False
+) -> list[Path]:
     """Remove temp files this tool left behind (crash, power loss). Only our pattern."""
     removed: list[Path] = []
-    try:
-        entries = list(os.scandir(directory))
-    except OSError:
-        return removed
-    now = time.time()
-    for entry in entries:
+    directories = [str(directory)]
+    cutoff = time.time() - older_than
+    while directories:
         try:
-            if now - entry.stat(follow_symlinks=False).st_mtime <= older_than:
-                continue
-            if _PART.search(entry.name) and entry.is_file(follow_symlinks=False):
-                os.unlink(entry.path)
-                removed.append(Path(entry.path))
-            elif _UNZIP_TMP.match(entry.name) and entry.is_dir(follow_symlinks=False):
-                shutil.rmtree(entry.path)  # an extraction interrupted by a crash
-                removed.append(Path(entry.path))
+            with os.scandir(directories.pop()) as entries:
+                for entry in entries:
+                    try:
+                        if _PART.search(entry.name) and entry.is_file(follow_symlinks=False):
+                            if entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                                os.unlink(entry.path)
+                                removed.append(Path(entry.path))
+                            continue
+                        if not (recursive or _UNZIP_TMP.match(entry.name)):
+                            continue
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                        if (
+                            _UNZIP_TMP.match(entry.name)
+                            and entry.stat(follow_symlinks=False).st_mtime < cutoff
+                        ):
+                            shutil.rmtree(entry.path)
+                            removed.append(Path(entry.path))
+                        elif recursive:
+                            directories.append(entry.path)
+                    except OSError:
+                        continue
         except OSError:
-            pass
+            continue
     return removed
 
 

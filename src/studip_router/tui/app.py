@@ -57,8 +57,7 @@ from .widgets import (
 # Keep the wordmark separate so it works without Braille glyph support.
 SIGNET = "⢀⣴⠶⠶⣦⡀\n⠿⠀⣿⣿⠀⣿\n⠀⠀⠀⣤⡾⠃"
 
-# key, title, description, factory. The first PRIMARY ones are always on the home
-# screen; the rest sit behind "More" (their keys work everywhere anyway).
+# Key, title, description and screen factory. PRIMARY keys form the quick menu.
 ACTIONS: list[tuple[str, str, str, Callable[[], Screen]]] = [
     ("s", "Sync now", "confirm and download", lambda: SyncView(True)),
     ("p", "Preview", "check files before syncing", SyncView),

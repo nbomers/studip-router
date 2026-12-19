@@ -20,7 +20,7 @@ from studip_router.fsutil import move_no_clobber, path_problem
 from studip_router.models import CourseDate
 from studip_router.planner import plan_course
 from studip_router.postprocess import merge_pdfs
-from studip_router.suggest import auto_route, file_category, folder_category, local_category_dirs
+from studip_router.suggest import auto_router, file_category, folder_category, local_category_dirs
 
 
 @pytest.mark.parametrize("value", [42, True, 3.5, "wrong", ["wrong"]])
@@ -63,7 +63,7 @@ def test_nonfinite_limits_rejected(root, value):
 
 @pytest.mark.parametrize("name", ["Präsentationen", "Handouts", "Zusammenfassungen"])
 def test_remote_and_local_synonyms_match(name):
-    assert auto_route(name, "", "a.pdf", [name]) == ("slides", name, "folder name")
+    assert auto_router([name])(name, "", "a.pdf") == ("slides", name, "folder name")
 
 
 @pytest.mark.parametrize(
@@ -81,7 +81,7 @@ def test_local_false_friends_are_not_targets(name, category):
 
 
 def test_custom_words_and_deep_folders():
-    assert auto_route("Werkstatt", "", "a.pdf", ["Werkstatt"], {"exercises": ("werkstatt",)}) == (
+    assert auto_router(["Werkstatt"], {"exercises": ("werkstatt",)})("Werkstatt", "", "a.pdf") == (
         "exercises",
         "Werkstatt",
         "folder name",

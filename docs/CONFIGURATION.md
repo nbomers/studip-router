@@ -38,9 +38,9 @@ every change is saved at once. The config file (`e` in the settings,
 
 | Folder | Where it comes from | Created automatically? |
 |---|---|---|
-| **Root** (`sync.root`) | asked in the setup; files go into the course folders inside it (unless you give a course an absolute target). `/`, your home folder itself and system folders are refused | the setup in the UI expects an existing folder; `studip init` creates it together with the course folders |
+| **Root** (`sync.root`) | chosen during setup. Course targets are relative to the root unless set to an absolute path. `/`, your home folder itself and system folders are refused | the UI setup and `studip init` can create it with the course folders |
 | **Course folder** | the setup matches each course to an existing folder in the root | the setup (UI and `studip init`) offers to create missing ones; for a new course choose *+ new folder* under `c`. A course folder that disappears later is an error (renamed or moved?), never silently recreated |
-| **Default folder** (`Sonstiges`) | files that no rule, folder name or file name places | **yes**, the first time a file needs it |
+| **Default folder** (`Sonstiges`) | files that no rule or automatic sorting places | **yes**, the first time a file needs it |
 | **Rule targets** | `target` of your rules | no: a missing one is an error, so a typo never creates folders. `sync.create_missing_dirs = true` creates them |
 | **Automatic targets** | your existing folders whose names match (`Übungen`, `Folien`, …) | never needed: only existing folders are used |
 

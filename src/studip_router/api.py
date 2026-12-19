@@ -372,7 +372,6 @@ class StudipClient:
                         title=attrs["title"],
                         start_semester=self._semesters.get(start) if start else None,
                         end_semester=self._semesters.get(end) if end else None,
-                        course_type=str(attrs.get("course-type") or ""),
                     )
                 )
             except (KeyError, TypeError, ValueError, AttributeError) as exc:

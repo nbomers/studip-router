@@ -7,7 +7,7 @@ import pytest
 from conftest import COURSE_ID, remote
 
 from studip_router.config import load
-from studip_router.suggest import auto_route, auto_target, file_category, suggest_rules
+from studip_router.suggest import auto_router, file_category, local_subdirs, suggest_rules
 from studip_router.tomlwrite import append_blocks, rule_block
 
 
@@ -16,6 +16,17 @@ def course_dir(root: Path) -> Path:
     d = root / "Example Course"
     (d / "Klausur" / "Altklausuren").mkdir(parents=True)
     return d
+
+
+def test_local_subdirs_includes_linked_directories_and_ignores_link_loops(tmp_path: Path) -> None:
+    course = tmp_path / "course"
+    course.mkdir()
+    slides = course / "Slides"
+    slides.mkdir()
+    (course / "Lecture notes").symlink_to(slides, target_is_directory=True)
+    loop = course / "loop"
+    loop.symlink_to(loop, target_is_directory=True)
+    assert local_subdirs(course) == ["Lecture notes", "Slides"]
 
 
 def test_suggests_by_folder_name(course_dir: Path) -> None:
@@ -147,15 +158,19 @@ def test_nested_remote_folders(tmp_path: Path) -> None:
     "folder", ["Notebooks", "notebooks", "Notebook", "Material/Notebooks/Woche 1", "notebook-03"]
 )
 def test_notebook_folders_go_to_the_exercise_folder(folder: str) -> None:
-    assert auto_target(folder, ["Folien", "Übungen", "Sonstiges"]) == ("exercises", "Übungen")
+    assert auto_router(["Folien", "Übungen", "Sonstiges"])(folder, "", "") == (
+        "exercises",
+        "Übungen",
+        "folder name",
+    )
 
 
 def test_notebooks_without_an_exercise_folder_stay_with_the_default() -> None:
-    assert auto_target("Notebooks", ["Folien", "Sonstiges"]) is None
+    assert auto_router(["Folien", "Sonstiges"])("Notebooks", "", "") is None
 
 
 def test_material_says_nothing() -> None:
-    assert auto_target("Material", ["Folien", "Übungen", "Klausur"]) is None
+    assert auto_router(["Folien", "Übungen", "Klausur"])("Material", "", "") is None
 
 
 def test_a_rule_still_wins_over_notebook_routing(tmp_path: Path) -> None:
@@ -189,23 +204,23 @@ LOCAL = ["Folien", "Übungen", "Klausur", "Literatur", "Sonstiges"]
 
 
 def test_file_name_decides_when_the_folder_says_nothing() -> None:
-    assert auto_route("", "", "Uebungsblatt_3.pdf", LOCAL) == ("exercises", "Übungen", "file name")
-    assert auto_route("Allgemeiner Dateiordner", "", "VL03_Einleitung.pdf", LOCAL) == (
+    assert auto_router(LOCAL)("", "", "Uebungsblatt_3.pdf") == ("exercises", "Übungen", "file name")
+    assert auto_router(LOCAL)("Allgemeiner Dateiordner", "", "VL03_Einleitung.pdf") == (
         "slides",
         "Folien",
         "file name",
     )
-    assert auto_route("Material", "", "Altklausur_2024.pdf", LOCAL)[:2] == ("exams", "Klausur")
+    assert auto_router(LOCAL)("Material", "", "Altklausur_2024.pdf")[:2] == ("exams", "Klausur")
 
 
 def test_a_telling_folder_name_wins_over_the_file_name() -> None:
     # an exercise sheet the lecturer put next to the slides stays with the slides
-    assert auto_route("Folien", "", "Blatt_3.pdf", LOCAL) == ("slides", "Folien", "folder name")
+    assert auto_router(LOCAL)("Folien", "", "Blatt_3.pdf") == ("slides", "Folien", "folder name")
 
 
 def test_homework_folder_type_means_exercises() -> None:
-    assert auto_route("Abgabe-Ordner XY", "HomeworkFolder", "x.pdf", LOCAL)[1] == "Übungen"
-    assert auto_route("Irgendwas", "HomeworkFolder", "x.pdf", LOCAL) == (
+    assert auto_router(LOCAL)("Abgabe-Ordner XY", "HomeworkFolder", "x.pdf")[1] == "Übungen"
+    assert auto_router(LOCAL)("Irgendwas", "HomeworkFolder", "x.pdf") == (
         "exercises",
         "Übungen",
         "Stud.IP folder type",
@@ -213,17 +228,17 @@ def test_homework_folder_type_means_exercises() -> None:
 
 
 def test_nothing_telling_stays_with_the_default_folder() -> None:
-    assert auto_route("Material", "StandardFolder", "Organisatorisches.pdf", LOCAL) is None
-    assert auto_route("", "", "Orga.pdf", LOCAL) is None
+    assert auto_router(LOCAL)("Material", "StandardFolder", "Organisatorisches.pdf") is None
+    assert auto_router(LOCAL)("", "", "Orga.pdf") is None
 
 
 def test_reading_needs_its_own_local_folder() -> None:
-    assert auto_route("Literatur", "", "x.pdf", LOCAL) == ("reading", "Literatur", "folder name")
-    assert auto_route("Literatur", "", "x.pdf", ["Folien", "Sonstiges"]) is None
+    assert auto_router(LOCAL)("Literatur", "", "x.pdf") == ("reading", "Literatur", "folder name")
+    assert auto_router(["Folien", "Sonstiges"])("Literatur", "", "x.pdf") is None
 
 
 def test_labor_is_an_exercise_folder() -> None:
-    assert auto_route("Labor", "", "x.pdf", LOCAL)[:2] == ("exercises", "Übungen")
+    assert auto_router(LOCAL)("Labor", "", "x.pdf")[:2] == ("exercises", "Übungen")
 
 
 def test_file_category_ignores_the_extension_and_underscores() -> None:

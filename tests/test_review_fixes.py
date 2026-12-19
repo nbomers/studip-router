@@ -30,7 +30,7 @@ from studip_router.planner import Kind, plan_course
 from studip_router.postprocess import PostprocessError, extract_zip
 from studip_router.rename import RenameError, RenameOptions, target_name
 from studip_router.state import SCHEMA_VERSION, State, StateError
-from studip_router.suggest import auto_target
+from studip_router.suggest import auto_router
 from studip_router.wizard import propose_target
 
 runner = CliRunner()
@@ -259,7 +259,7 @@ def test_follow_up_course_is_not_matched_to_last_semesters_folder() -> None:
     "folder", ["Code Examples", "Beispiele/Examples", "Cheat Sheets", "Scripts"]
 )
 def test_false_friends_are_not_routed(folder: str) -> None:
-    assert auto_target(folder, ["Folien", "Klausur", "Skript", "Übungen"]) is None
+    assert auto_router(["Folien", "Klausur", "Skript", "Übungen"])(folder, "", "") is None
 
 
 @pytest.mark.parametrize(
@@ -267,7 +267,7 @@ def test_false_friends_are_not_routed(folder: str) -> None:
     [("Altklausuren", "Klausur"), ("Übungsblätter", "Übungen"), ("Skripte", "Skript")],
 )
 def test_real_categories_still_route(folder: str, expected: str) -> None:
-    found = auto_target(folder, ["Klausur", "Skript", "Übungen"])
+    found = auto_router(["Klausur", "Skript", "Übungen"])(folder, "", "")
     assert found is not None and found[1] == expected
 
 

@@ -22,24 +22,19 @@ from . import cli_accounts as cli_accounts  # register commands
 from . import cli_rules as cli_rules  # register commands
 from . import cli_services as cli_services  # register commands
 from .api import ApiError, AuthFailed, StudipClient, base_url_problem, normalize_base_url
-from .cli_context import OPTS as OPTS
-from .cli_context import ConfigOpt as ConfigOpt
-from .cli_context import CourseOpt as CourseOpt
-from .cli_context import _jsonable as _jsonable
+from .cli_context import (
+    OPTS,
+    ConfigOpt,
+    CourseOpt,
+    console,
+    emit_json,
+    err,
+    fail,
+    find_course,
+    load_config,
+    open_client,
+)
 from .cli_context import app as app
-from .cli_context import auth_app as auth_app
-from .cli_context import config_app as config_app
-from .cli_context import console as console
-from .cli_context import emit_json as emit_json
-from .cli_context import err as err
-from .cli_context import fail as fail
-from .cli_context import find_course as find_course
-from .cli_context import ignore_app as ignore_app
-from .cli_context import load_config as load_config
-from .cli_context import open_client as open_client
-from .cli_context import pdf_app as pdf_app
-from .cli_context import rules_app as rules_app
-from .cli_context import schedule_app as schedule_app
 from .config import DEFAULT_COURSE_FOLDERS, Config, ConfigError, load, unsafe_folder
 from .config import parse as parse_config
 from .dates import check_dates

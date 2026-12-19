@@ -1,4 +1,4 @@
-"""A report about a file sorted into the wrong folder (roadmap item 18).
+"""A report about a file sorted into the wrong folder.
 
 The text holds only what the keyword lists need: the Stud.IP folder name, the
 file name, what placed it and where. No course name, no IDs, no paths outside
